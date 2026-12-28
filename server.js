@@ -31,6 +31,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS orders_phone ON orders(phone);
   CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
   CREATE TABLE IF NOT EXISTS customers (phone TEXT PRIMARY KEY, data TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS stock_moves (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 `);
 // rev: tăng mỗi khi server tự ghi đơn (webhook / kéo từ SuperShip) để trình duyệt đang mở lấy về
 if (!db.prepare('PRAGMA table_info(orders)').all().some(c => c.name === 'rev')) db.exec('ALTER TABLE orders ADD COLUMN rev INTEGER NOT NULL DEFAULT 0');
@@ -50,24 +51,28 @@ const q = {
   custAll: db.prepare('SELECT phone, data FROM customers'),
   custSet: db.prepare('INSERT INTO customers (phone, data) VALUES (?, ?) ON CONFLICT(phone) DO UPDATE SET data = excluded.data'),
   custDel: db.prepare('DELETE FROM customers WHERE phone = ?'),
+  moveAll: db.prepare('SELECT data FROM stock_moves ORDER BY rowid'),
+  moveSet: db.prepare('INSERT INTO stock_moves (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data'),
+  moveDel: db.prepare('DELETE FROM stock_moves WHERE id = ?'),
 };
 const str = v => v == null ? null : String(v);
+const stockMoves = () => q.moveAll.all().map(r => JSON.parse(r.data));
 
 function readState(){
   const meta = {}; for (const r of q.metaAll.all()) meta[r.k] = JSON.parse(r.v);
   if (!meta.state) return null;
   const customers = {}; for (const r of q.custAll.all()) customers[r.phone] = JSON.parse(r.data);
-  return Object.assign({}, meta.state, { products: meta.products || [], orders: q.ordersAll.all().map(r => JSON.parse(r.data)), customers });
+  return Object.assign({}, meta.state, { products: meta.products || [], orders: q.ordersAll.all().map(r => JSON.parse(r.data)), customers, stockMoves: stockMoves() });
 }
 const getMeta = k => { const r = q.metaAll.all().find(x => x.k === k); return r ? JSON.parse(r.v) : null; };
 function upsertOrder(o){
   q.orderSet.run(String(o.id), str(o.soc), str(o.ssCode), str(o.status), str(o.receiver && o.receiver.phone), str(o.createdAt), str(o.updatedAt), JSON.stringify(o));
 }
-// Thay đổi: { meta?, products?, orders?: [..], deleteOrders?: [id], customers?: {phone: obj}, deleteCustomers?: [phone], replace?: true }
+// Thay đổi: { meta?, products?, orders?: [..], deleteOrders?: [id], customers?: {phone: obj}, deleteCustomers?: [phone], stockMoves?: [..], deleteStockMoves?: [id], replace?: true }
 function applyChanges(ch){
   db.exec('BEGIN');
   try {
-    if (ch.replace) db.exec('DELETE FROM orders; DELETE FROM customers; DELETE FROM meta;');
+    if (ch.replace) db.exec('DELETE FROM orders; DELETE FROM customers; DELETE FROM meta; DELETE FROM stock_moves;');
     if (ch.meta) q.metaSet.run('state', JSON.stringify(ch.meta));
     if (ch.products) q.metaSet.run('products', JSON.stringify(ch.products));
     let rev = null;
@@ -80,6 +85,8 @@ function applyChanges(ch){
     for (const id of ch.deleteOrders || []) q.orderDel.run(String(id));
     for (const [phone, c] of Object.entries(ch.customers || {})) q.custSet.run(phone, JSON.stringify(c));
     for (const phone of ch.deleteCustomers || []) q.custDel.run(String(phone));
+    for (const m of ch.stockMoves || []) if (m && m.id) q.moveSet.run(String(m.id), JSON.stringify(m));
+    for (const id of ch.deleteStockMoves || []) q.moveDel.run(String(id));
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
@@ -276,7 +283,7 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/api/state' && req.method === 'GET') return send(res, 200, { state: readState(), rev: q.maxRev.get().rev, build: BUILD });
-    if (url.pathname === '/api/orders' && req.method === 'GET') return send(res, 200, { orders: q.ordersAfter.all(+url.searchParams.get('after') || 0).map(r => JSON.parse(r.data)), rev: q.maxRev.get().rev, build: BUILD });
+    if (url.pathname === '/api/orders' && req.method === 'GET') return send(res, 200, { orders: q.ordersAfter.all(+url.searchParams.get('after') || 0).map(r => JSON.parse(r.data)), stockMoves: stockMoves(), rev: q.maxRev.get().rev, build: BUILD });
     if (url.pathname === '/api/supership/pull' && req.method === 'POST'){
       const { codes } = await readBody(req); const orders = [], errors = [];
       for (const code of [...new Set((codes || []).map(c => String(c).trim()).filter(Boolean))].slice(0, 500)){

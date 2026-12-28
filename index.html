@@ -320,7 +320,7 @@ function defaults(){
   return { version:1, sample:false, seq:0,
     settings:{ demo:true, apiBase:'https://api.mysupership.vn', token:'', payer:'2', config:'1', printSize:'A5', autoSync:0, prefix:'DH', packCost:0, fbToken:'', fbAccounts:'', fbVersion:'v25.0', fbAuto:true, fbLast:'',
       pickup:{code:'',name:'',contact:'',phone:'',address:'',province:'',district:'',commune:''} },
-    products:[], orders:[], customers:{}, areas:{province:null, district:{}, commune:{}},
+    products:[], orders:[], customers:{}, stockMoves:[], areas:{province:null, district:{}, commune:{}},
     ads:[], adNotes:{}, adChannels:[...AD_CHANNELS] };
 }
 function setState(d){ S = Object.assign(defaults(), d); S.settings = Object.assign(defaults().settings, d.settings||{}); S.settings.pickup = Object.assign(defaults().settings.pickup, (d.settings||{}).pickup||{}); }
@@ -337,28 +337,31 @@ async function load(){
 }
 
 // ---------- Lưu vào DB: chỉ gửi phần thay đổi so với lần lưu trước ----------
-let saveT, saving = null, saved = {meta:'', products:'', orders:new Map(), customers:new Map()}, replaceNext = false;
-const metaOf = () => { const m = Object.assign({}, S); delete m.products; delete m.orders; delete m.customers; return m; };
+let saveT, saving = null, saved = {meta:'', products:'', orders:new Map(), customers:new Map(), moves:new Map()}, replaceNext = false;
+const metaOf = () => { const m = Object.assign({}, S); delete m.products; delete m.orders; delete m.customers; delete m.stockMoves; return m; };
 function snapshot(){
   return { meta:JSON.stringify(metaOf()), products:JSON.stringify(S.products),
-    orders:new Map(S.orders.map(o => [o.id, JSON.stringify(o)])), customers:new Map(Object.entries(S.customers).map(([k, v]) => [k, JSON.stringify(v)])) };
+    orders:new Map(S.orders.map(o => [o.id, JSON.stringify(o)])), customers:new Map(Object.entries(S.customers).map(([k, v]) => [k, JSON.stringify(v)])), moves:new Map(S.stockMoves.map(m => [m.id, JSON.stringify(m)])) };
 }
 function markSaved(){ saved = snapshot(); }
 function diff(cur){
   const ch = {}; let n = 0; let base = saved;
-  if (replaceNext) { ch.replace = true; base = {meta:'', products:'', orders:new Map(), customers:new Map()}; }
+  if (replaceNext) { ch.replace = true; base = {meta:'', products:'', orders:new Map(), customers:new Map(), moves:new Map()}; }
   if (cur.meta !== base.meta) { ch.meta = JSON.parse(cur.meta); n++; }
   if (cur.products !== base.products) { ch.products = JSON.parse(cur.products); n++; }
   for (const [id, j] of cur.orders) if (base.orders.get(id) !== j) { (ch.orders = ch.orders || []).push(JSON.parse(j)); n++; }
   for (const id of base.orders.keys()) if (!cur.orders.has(id)) { (ch.deleteOrders = ch.deleteOrders || []).push(id); n++; }
   for (const [k, j] of cur.customers) if (base.customers.get(k) !== j) { (ch.customers = ch.customers || {})[k] = JSON.parse(j); n++; }
   for (const k of base.customers.keys()) if (!cur.customers.has(k)) { (ch.deleteCustomers = ch.deleteCustomers || []).push(k); n++; }
+  for (const [id, j] of cur.moves) if (base.moves.get(id) !== j) { (ch.stockMoves = ch.stockMoves || []).push(JSON.parse(j)); n++; }
+  for (const id of base.moves.keys()) if (!cur.moves.has(id)) { (ch.deleteStockMoves = ch.deleteStockMoves || []).push(id); n++; }
   return n || ch.replace ? ch : null;
 }
 async function flush(throwErr){
   clearTimeout(saveT);
   if (saving) { await saving.catch(() => {}); }
   const cur = snapshot(); const ch = diff(cur); if (!ch) return;
+  UI.flushes = (UI.flushes || 0) + 1;
   saving = fetch('api/state', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(ch)})
     .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status); saved = cur; replaceNext = false; UI.saveErr = false; });
   try { await saving; }
@@ -384,16 +387,25 @@ function mergeOrders(list){
   if (n) S.orders.sort((a, b) => String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
   return n;
 }
+// Nhận phiếu kho do tab / máy khác ghi; bỏ qua nếu tab này đang lưu hoặc có phiếu chưa lưu (lần sau nhận)
+function mergeMoves(list, flushes){
+  if (!Array.isArray(list) || saving || (UI.flushes || 0) !== flushes) return false;
+  const cur = snapshot().moves; const same = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+  if (!same(cur, saved.moves)) return false;
+  const next = new Map(list.map(m => [m.id, JSON.stringify(m)])); if (same(cur, next)) return false;
+  S.stockMoves = list; saved.moves = next; return true;
+}
 async function pollServer(){
   if (!S || document.hidden) return;
   try {
-    const r = await serverApi('GET', 'api/orders?after=' + UI.rev); UI.rev = r.rev;
+    const f0 = UI.flushes || 0; const r = await serverApi('GET', 'api/orders?after=' + UI.rev); UI.rev = r.rev;
+    const moved = mergeMoves(r.stockMoves, f0);
     if (r.build && UI.build && r.build !== UI.build && !UI.newBuild){
       UI.newBuild = true;
       const t = toast('Có bản CRM mới – bấm vào đây để tải lại trang.', 'warn', 3600e3);
       t.style.cursor = 'pointer'; t.onclick = async () => { try { await flush(true); } catch(e) {} location.reload(); };
     }
-    if (mergeOrders(r.orders) || UI.pendingRender){
+    if (mergeOrders(r.orders) || moved || UI.pendingRender){
       const typing = document.activeElement && document.activeElement.closest('#main input, #main textarea, #main select, #modal-root, #drawer-root input');
       if (typing) UI.pendingRender = true; else { UI.pendingRender = false; rerender(true); }
     }
@@ -779,6 +791,7 @@ const VIEWS = {
   'issues':{label:'Cần xử lý', render:vIssues},
   'customers':{label:'Khách hàng', render:vCustomers, after:afterCustomers},
   'products':{label:'Sản phẩm', render:vProducts},
+  'stock':{label:'Tồn kho', render:vStock},
   'ads':{label:'Quảng cáo', render:vAds, after:afterAds},
   'cod':{label:'Đối soát COD', render:vCod},
   'config':{label:'Cài đặt', render:vConfig, after:afterConfig},
@@ -786,9 +799,9 @@ const VIEWS = {
 const currentView = () => { const h = location.hash.slice(1); return VIEWS[h] ? h : 'overview'; };
 function go(v){ if (location.hash.slice(1) === v) render(); else location.hash = v; }
 function renderNav(v){
-  const issues = issueOrders(false).length;
+  const badges = {issues:issueOrders(false).length, stock:stockData().rows.filter(x => x.low).length};
   $('#side').innerHTML = `<div class="brand"><b>Sổ Đơn</b><span class="mode ${S.settings.demo?'':'live'}"><i></i>${S.settings.demo?'Chế độ demo':'Đang kết nối thật'}</span></div>
-    ${Object.entries(VIEWS).filter(([, x]) => !x.hidden).map(([k, x]) => `<a class="nav ${k===v || VIEWS[v].nav===k?'on':''}" href="#${k}"><span>${x.label}</span>${k==='issues' && issues ? `<span class="badge">${issues}</span>` : ''}</a>`).join('')}
+    ${Object.entries(VIEWS).filter(([, x]) => !x.hidden).map(([k, x]) => `<a class="nav ${k===v || VIEWS[v].nav===k?'on':''}" href="#${k}"><span>${x.label}</span>${badges[k] ? `<span class="badge">${badges[k]}</span>` : ''}</a>`).join('')}
     <div class="side-foot">Đồng bộ với SuperShip API. Dữ liệu lưu trong DB trên server – vẫn nên sao lưu định kỳ trong Cài đặt.</div>`;
 }
 function banner(){
@@ -1077,7 +1090,7 @@ function renderItems(){
   $('#items').innerHTML = `<table class="tbl compact"><thead><tr><th style="min-width:150px">SKU</th><th>Tên sản phẩm</th><th class="num" style="width:90px">SL</th><th></th></tr></thead><tbody>
     ${f.items.map((i, k) => { const p = findProduct(i.sku); return `<tr>
       <td><input type="text" list="sku-list" data-item="sku" data-i="${k}" value="${esc(i.sku)}" placeholder="Vd: 2ROUGAL" class="mono ${i.sku && !p ? 'err' : ''}" aria-label="SKU dòng ${k+1}"></td>
-      <td>${p ? esc(p.name) : i.sku ? '<span class="bad-txt sm">Không có SKU này trong danh sách sản phẩm</span>' : '<span class="muted sm">Chọn hoặc gõ SKU</span>'}</td>
+      <td>${p ? esc(p.name) + (st => st == null ? '' : `<div class="sm ${st <= 0 ? 'bad-txt' : 'muted'}">Tồn kho: ${fmtNum(st)}</div>`)(stockOf(p)) : i.sku ? '<span class="bad-txt sm">Không có SKU này trong danh sách sản phẩm</span>' : '<span class="muted sm">Chọn hoặc gõ SKU</span>'}</td>
       <td><input type="number" min="1" data-item="qty" data-i="${k}" value="${i.qty}" class="num" aria-label="Số lượng dòng ${k+1}"></td>
       <td><button type="button" class="btn sm ghost" data-act="item-del" data-i="${k}" aria-label="Xoá dòng">×</button></td></tr>`; }).join('')}
   </tbody></table>`;
@@ -1103,7 +1116,10 @@ function renderSummary(){
   const f = UI.form; const t = totalsOf(f); const fee = f.fee;
   const shipPaidByReceiver = f.payer === '2';
   const box = $('#sum'); if (!box) return;
+  const need = new Map(); f.items.forEach(i => { const p = findProduct(i.sku); if (p) need.set(p, (need.get(p) || 0) + (+i.qty || 0)); });
+  const short = [...need].map(([p, q]) => ({p, q, st:stockOf(p)})).filter(x => x.st != null && x.q > x.st);
   box.innerHTML = `
+    ${short.length ? `<div class="hint bad" style="margin-bottom:10px"><span><strong>Không đủ tồn kho:</strong> ${short.map(x => `${esc(x.p.sku)} cần ${fmtNum(x.q)}, còn ${fmtNum(x.st)}`).join('; ')}</span></div>` : ''}
     <div class="sumrow"><span>Giá đơn hàng</span><span>${f.price !== '' ? fmtMoney(t.subtotal) : '<span class="muted">Chưa nhập</span>'}</span></div>
     <div class="sumrow"><span>Thu hộ (COD)</span><span>${fmtMoney(t.amount)}</span></div>
     <div class="sumrow"><label for="s-weight">Cân nặng (gram)</label><input type="number" id="s-weight" class="num" min="1" value="${f.weight !== '' ? f.weight : ''}" placeholder="${t.autoWeight}"></div>
@@ -1496,6 +1512,92 @@ function vProducts(){
     return `<tr><td><input type="text" class="mono" data-prod="${i}" data-f="sku" value="${esc(p.sku)}" aria-label="SKU"></td><td><input type="text" data-prod="${i}" data-f="name" value="${esc(p.name)}" aria-label="Tên"></td><td><input type="number" class="num" min="0" step="1000" data-prod="${i}" data-f="cost" value="${p.cost||0}" aria-label="Giá vốn"></td><td><input type="number" class="num" min="1" data-prod="${i}" data-f="weight" value="${p.weight}" aria-label="Cân nặng"></td><td class="num">${fmtNum(sold)}</td><td><button class="btn sm ghost" data-act="prod-del" data-i="${i}" aria-label="Xoá">×</button></td></tr>`; }).join('') || '<tr><td colspan="6" class="empty">Chưa có sản phẩm. Thêm sản phẩm trước khi tạo đơn.</td></tr>'}
   </tbody></table></div></div>
   <p class="muted sm" style="margin-top:10px">Giá vốn và chi phí đóng gói chỉ dùng để tính lợi nhuận ở Tổng quan, Quảng cáo và Đối soát COD, không gửi sang SuperShip.</p>`;
+}
+
+// ---------- Tồn kho ----------
+// Số tồn không lưu sẵn mà tính lại từ phiếu kho + đơn hàng, nên trạng thái đơn đổi kiểu gì cũng không bị trừ/cộng hai lần:
+//   tồn = lần kiểm kho gần nhất + nhập − xuất khác − đơn đẩy đi sau đó + đơn huỷ / đã trả hàng về sau đó
+const MOVE_TYPES = {in:'Nhập hàng', out:'Xuất khác', count:'Kiểm kho'};
+const minStockOf = p => p.minStock == null || p.minStock === '' ? 5 : Math.max(0, +p.minStock || 0);
+const journeyTimes = (o, re) => (o.journeys || []).filter(j => !re || re.test(foldName(j.status))).map(j => +new Date(j.time)).filter(t => t > 0);
+const leftAt = o => { const c = +new Date(o.createdAt), t = journeyTimes(o); return t.length ? Math.min(...t) : c; };
+// Lúc hàng quay lại kho: đơn huỷ hoặc đơn đã trả hàng về shop; còn lại là null
+function backAt(o){
+  const re = o.status === '0' ? /^hu[yi]/ : ['17','21'].includes(o.status) ? /^da (tra hang|doi soat tra hang)/ : null; if (!re) return null;
+  const t = journeyTimes(o, re); return t.length ? Math.min(...t) : +new Date(o.updatedAt || o.createdAt);
+}
+function orderUnits(o){
+  return (o.items || []).flatMap(i => { const q = +i.qty || 0, p = productOfItem(i); if (p) return [{p, q}];
+    const parts = parseSkuText(i.sku); return parts.length && parts.every(x => x.product) ? parts.map(x => ({p:x.product, q:q * x.mult})) : [{p:null, q, label:i.sku || i.name || '?'}]; });
+}
+function stockData(){
+  const by = new Map(S.products.map(p => [p, {p, start:null, qty:null, waiting:0, returning:0, sold30:0}])); const unknown = new Map();
+  for (const m of [...S.stockMoves].sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0)){
+    const x = by.get(findProduct(m.sku)); if (!x) continue;
+    if (m.type === 'count' || x.start == null){ x.start = +new Date(m.at); x.qty = 0; }
+    x.qty += m.type === 'out' ? -m.qty : m.qty;
+  }
+  const first = Math.min(...[...by.values()].map(x => x.start ?? Infinity)); const t30 = Date.now() - 30*DAY;
+  for (const o of S.orders){
+    if (o.status === 'draft') continue;
+    const g = groupOf(o.status).id, out = leftAt(o), back = backAt(o);
+    for (const {p, q, label} of orderUnits(o)){
+      if (!p){ if (out >= first && g !== 'cancelled') unknown.set(label, (unknown.get(label) || 0) + 1); continue; }
+      const x = by.get(p);
+      if (g === 'pending') x.waiting += q; else if (g === 'returning') x.returning += q;
+      if (out >= t30 && !['cancelled','returning','returned'].includes(g)) x.sold30 += q;
+      if (x.start == null) continue;
+      if (out >= x.start){ if (back == null) x.qty -= q; } else if (back != null && back >= x.start) x.qty += q;
+    }
+  }
+  const rows = [...by.values()]; rows.forEach(x => { x.low = x.qty != null && x.qty <= minStockOf(x.p); });
+  return {rows, unknown};
+}
+const stockOf = p => { const x = stockData().rows.find(r => r.p === p); return x ? x.qty : null; };
+function vStock(){
+  const {rows, unknown} = stockData(); const on = rows.filter(x => x.qty != null); const low = on.filter(x => x.low), out = on.filter(x => x.qty <= 0);
+  const order = [...rows].sort((a, b) => (b.low - a.low) || ((a.qty == null) - (b.qty == null)));
+  const dash = '<span class="muted">—</span>'; const num = v => v ? fmtNum(v) : dash;
+  const state = x => x.qty == null ? '<span class="muted sm">Chưa nhập tồn</span>' : x.qty < 0 ? '<span class="pill tone-bad">Âm kho</span>' : x.qty === 0 ? '<span class="pill tone-bad">Hết hàng</span>' : x.low ? '<span class="pill tone-warn">Sắp hết</span>' : '<span class="pill tone-ok">Còn hàng</span>';
+  const days = x => x.qty == null || !x.sold30 ? dash : x.qty <= 0 ? '0 ngày' : '~' + fmtNum(x.qty / (x.sold30 / 30)) + ' ngày';
+  const moves = [...S.stockMoves].sort((a, b) => a.at < b.at ? 1 : -1);
+  return `<div class="page-head"><div><h1>Tồn kho</h1><p>Đơn đẩy lên SuperShip tự trừ tồn. Đơn huỷ và đơn đã trả hàng về tự cộng lại. Đơn nháp không trừ.</p></div><div class="row wrap"><button class="btn" data-act="stock-open" data-type="count">Kiểm kho</button><button class="btn" data-act="stock-open" data-type="out">Xuất khác</button><button class="btn primary" data-act="stock-open" data-type="in">+ Nhập hàng</button></div></div>
+  ${!on.length && S.products.length ? '<div class="hint" style="margin-bottom:16px"><span><strong>Bắt đầu:</strong> bấm Kiểm kho và nhập số đang có trong kho của từng sản phẩm. Từ lúc đó CRM tự trừ theo đơn mới.</span></div>' : ''}
+  ${unknown.size ? `<div class="hint bad" style="margin-bottom:16px"><span><strong>Có mã không khớp sản phẩm nào nên chưa trừ tồn:</strong> ${[...unknown].slice(0, 8).map(([k, n]) => `${esc(k)} (${n} đơn)`).join(', ')}${unknown.size > 8 ? '…' : ''}. Thêm SKU này ở trang Sản phẩm để trừ đúng.</span></div>` : ''}
+  <div class="kpis">
+    <div class="kpi"><span class="lbl">Tổng tồn</span><span class="val">${fmtNum(sum(on, x => Math.max(0, x.qty)))}</span><span class="sub">${on.length}/${rows.length} sản phẩm đã nhập tồn</span></div>
+    <div class="kpi"><span class="lbl">Giá trị tồn</span><span class="val">${fmtMoney(sum(on, x => Math.max(0, x.qty) * (+x.p.cost || 0)))}</span><span class="sub">Theo giá vốn hiện tại</span></div>
+    <div class="kpi ${low.length ? 'alert' : ''}"><span class="lbl">Cần nhập thêm</span><span class="val">${low.length}</span><span class="sub">${out.length} sản phẩm đã hết</span></div>
+    <div class="kpi"><span class="lbl">Đang hoàn về</span><span class="val">${fmtNum(sum(rows, x => x.returning))}</span><span class="sub">Cộng lại khi shop nhận hàng trả</span></div>
+  </div>
+  <div class="panel"><div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Sản phẩm</th><th class="num">Tồn kho</th><th>Tình trạng</th><th class="num" title="Đã trừ khỏi tồn">Chờ lấy</th><th class="num">Đang hoàn</th><th class="num">Bán 30 ngày</th><th class="num">Đủ bán</th><th class="num">Giá trị</th><th class="num" style="width:110px">Báo khi còn</th><th></th></tr></thead><tbody>
+  ${order.map(x => { const i = S.products.indexOf(x.p); return `<tr><td><div class="mono strong">${esc(x.p.sku)}</div><div class="muted sm">${esc(x.p.name)}</div></td><td class="num strong ${x.qty != null && x.qty <= 0 ? 'bad-txt' : ''}">${x.qty == null ? dash : fmtNum(x.qty)}</td><td>${state(x)}</td><td class="num">${num(x.waiting)}</td><td class="num">${num(x.returning)}</td><td class="num">${num(x.sold30)}</td><td class="num nowrap">${days(x)}</td><td class="num nowrap">${x.qty > 0 ? fmtMoney(x.qty * (+x.p.cost || 0)) : dash}</td><td><input type="number" class="num" min="0" data-minstock="${i}" value="${minStockOf(x.p)}" aria-label="Báo khi còn"></td><td class="nowrap"><button class="btn sm" data-act="stock-open" data-type="in" data-i="${i}">Nhập</button> <button class="btn sm ghost" data-act="stock-open" data-type="count" data-i="${i}">Kiểm</button></td></tr>`; }).join('') || '<tr><td colspan="10" class="empty">Chưa có sản phẩm. Thêm ở trang Sản phẩm trước.</td></tr>'}
+  </tbody></table></div></div>
+  <div class="panel" style="margin-top:16px"><div class="panel-h"><h3>Lịch sử phiếu kho</h3><span class="muted sm">${moves.length > 100 ? '100 phiếu gần nhất' : moves.length + ' phiếu'}</span></div><div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Lúc</th><th>Loại</th><th>SKU</th><th class="num">Số lượng</th><th>Ghi chú</th><th></th></tr></thead><tbody>
+  ${moves.slice(0, 100).map(m => `<tr><td class="nowrap">${fmtDate(m.at)}</td><td>${MOVE_TYPES[m.type] || ''}</td><td class="mono">${esc(m.sku)}</td><td class="num strong">${m.type === 'in' ? '+' : m.type === 'out' ? '−' : '= '}${fmtNum(m.qty)}</td><td class="sm">${esc(m.note)}</td><td><button class="btn sm ghost" data-act="stock-del" data-id="${esc(m.id)}" aria-label="Xoá phiếu">×</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Chưa có phiếu nào.</td></tr>'}
+  </tbody></table></div></div>
+  <p class="muted sm" style="margin-top:10px">Đơn giao một phần, hàng hoàn bị hỏng: ghi thêm phiếu Nhập hàng hoặc Xuất khác để chỉnh cho đúng.</p>`;
+}
+function openStock(type, only){
+  const help = {in:'Nhập số lượng vừa về kho.', out:'Hàng hỏng, tặng, bán trực tiếp… (không phải đơn SuperShip).', count:'Nhập số thực đếm trong kho lúc này, không tính hàng đã đóng cho đơn đã đẩy lên SuperShip. Số này thay cho số tồn cũ.'}[type];
+  const cur = new Map(stockData().rows.map(x => [x.p, x.qty]));
+  const list = S.products.map((p, i) => ({p, i})).filter(x => only == null || x.i === only);
+  openModal(`<div class="row between"><h3>${MOVE_TYPES[type]}</h3><button class="icon-btn" data-act="modal-close" aria-label="Đóng">×</button></div><p class="muted">${help}${list.length > 1 ? ' Bỏ trống sản phẩm không thay đổi.' : ''}</p>
+    <div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Sản phẩm</th><th class="num">Tồn hiện tại</th><th class="num" style="width:130px">${type === 'count' ? 'Số đếm được' : 'Số lượng'}</th></tr></thead><tbody>
+    ${list.map(({p}) => `<tr><td><div class="mono strong">${esc(p.sku)}</div><div class="muted sm">${esc(p.name)}</div></td><td class="num">${cur.get(p) == null ? '—' : fmtNum(cur.get(p))}</td><td><input type="number" class="num" min="${type === 'count' ? 0 : 1}" step="1" data-stock-sku="${esc(p.sku)}" aria-label="Số lượng ${esc(p.sku)}"></td></tr>`).join('') || '<tr><td colspan="3" class="empty">Chưa có sản phẩm.</td></tr>'}
+    </tbody></table></div>
+    <div class="field"><label for="stock-note">Ghi chú</label><input type="text" id="stock-note" placeholder="${type === 'in' ? 'Vd: lô hàng nhà cung cấp A' : type === 'out' ? 'Vd: hàng vỡ' : 'Vd: kiểm kho cuối tháng'}"></div>
+    <div class="row end"><button class="btn ghost" data-act="modal-close">Thôi</button><button class="btn primary" data-act="stock-save" data-type="${type}">Lưu ${MOVE_TYPES[type].toLowerCase()}</button></div>`, list.length > 1 ? '' : 'narrow');
+  const el = $('[data-stock-sku]'); if (el) el.focus();
+}
+function saveStock(type){
+  const els = $$('[data-stock-sku]').filter(e => e.value !== '' || e.validity.badInput);
+  const bad = els.filter(e => e.value === '' || !Number.isInteger(+e.value) || +e.value < (type === 'count' ? 0 : 1)); els.forEach(e => e.classList.toggle('err', bad.includes(e)));
+  if (bad.length) return toast('Số lượng phải là số nguyên' + (type === 'count' ? ' từ 0 trở lên.' : ' lớn hơn 0.'), 'bad');
+  if (!els.length) return toast('Chưa nhập số lượng nào.', 'warn');
+  const at = new Date().toISOString(), note = $('#stock-note').value.trim();
+  for (const e of els) S.stockMoves.push({id:uid(), at, sku:e.dataset.stockSku, type, qty:+e.value, note});
+  save(); closeModal(); render(); toast(`Đã lưu ${MOVE_TYPES[type].toLowerCase()}: ${els.length} sản phẩm.`, 'ok');
 }
 
 // ---------- Trang: Quảng cáo (nhập tay chi phí mỗi ngày) ----------
@@ -1894,11 +1996,14 @@ const H = {
   'cust-tag': a => { const m = custMeta(a.dataset.phone); const t = a.dataset.tag; m.tags = m.tags.includes(t) ? m.tags.filter(x => x !== t) : [...m.tags, t]; save(); render(); },
   'cust-new-order': a => { const c = customerMap().get(a.dataset.phone); UI.form = blankForm(); UI.form.receiver = {...c.receiver}; UI.editId = null; closeDrawer(); go('new-order'); },
   'prod-add': () => { S.products.push({sku:'SKU' + (S.products.length + 1), name:'Sản phẩm mới', cost:0, weight:500}); save(); render(); const ins = $$('[data-f="sku"]'); ins[ins.length-1].select(); },
-  'prod-del': a => { const p = S.products[+a.dataset.i]; confirmBox('Xoá sản phẩm ' + p.sku + '?', 'Các đơn cũ vẫn giữ thông tin sản phẩm này.', 'Xoá', () => { S.products.splice(+a.dataset.i, 1); save(); render(); }, true); },
+  'prod-del': a => { const p = S.products[+a.dataset.i]; confirmBox('Xoá sản phẩm ' + p.sku + '?', 'Các đơn cũ vẫn giữ thông tin sản phẩm này. Phiếu kho của sản phẩm cũng bị xoá.', 'Xoá', () => { S.stockMoves = S.stockMoves.filter(m => m.sku !== p.sku); S.products.splice(+a.dataset.i, 1); save(); render(); }, true); },
   'cfg-test': async a => { const out = $('#cfg-test-out'); out.className = 'sm'; out.textContent = 'Đang kiểm tra…'; a.disabled = true;
     try { const r = await api('GET','/v1/partner/orders/status'); out.className = 'sm ok-txt'; out.textContent = `Kết nối được${S.settings.demo ? ' (demo)' : ''}: nhận ${(r.results||[]).length} trạng thái đơn.`; } catch(e) { out.className = 'sm bad-txt'; out.textContent = e.message; } a.disabled = false; },
   'cfg-wh-load': async a => { a.disabled = true; try { const r = await api('GET','/v1/partner/warehouses'); UI.warehouses = r.results || []; renderWarehouses(); } catch(e) { toast(e.message, 'bad'); } a.disabled = false; },
   'cfg-wh-pick': a => { const w = UI.warehouses.find(x => x.code === a.dataset.code); const p = S.settings.pickup; p.code = w.code; p.name = w.name; p.address = w.address || p.address; save(); toast('Đã chọn ' + w.name + '. Kiểm tra lại tỉnh, quận, phường của kho bên dưới.', 'ok', 5000); render(); },
+  'stock-open': a => openStock(a.dataset.type, a.dataset.i === undefined ? null : +a.dataset.i),
+  'stock-save': a => saveStock(a.dataset.type),
+  'stock-del': a => { const m = S.stockMoves.find(x => x.id === a.dataset.id); if (m) confirmBox('Xoá phiếu kho?', `${MOVE_TYPES[m.type]} ${m.sku}: ${fmtNum(m.qty)}. Số tồn sẽ được tính lại.`, 'Xoá', () => { S.stockMoves = S.stockMoves.filter(x => x.id !== m.id); save(); render(); }, true); },
   'cfg-export': () => exportData(),
   'cfg-clear-sample': () => confirmBox('Xoá dữ liệu mẫu?', 'Xoá toàn bộ đơn và khách mẫu, tắt chế độ demo. Danh sách sản phẩm mẫu được giữ lại để bạn sửa giá cho đúng.', 'Xoá dữ liệu mẫu', () => { S.orders = []; S.customers = {}; S.sample = false; S.seq = 0; S.settings.demo = false; S.settings.pickup = defaults().settings.pickup; save(); toast('Đã xoá dữ liệu mẫu. Nhập token và kho lấy hàng để bắt đầu.', 'ok', 6000); render(); }),
   'cfg-clear-all': () => confirmBox('Xoá toàn bộ dữ liệu?', 'Tất cả đơn, khách, sản phẩm và cài đặt trong DB sẽ bị xoá. Đơn trên SuperShip không bị ảnh hưởng.', 'Xoá hết', () => { S = defaults(); S.settings.demo = false; saveReplace(); render(); }, true),
@@ -1913,9 +2018,10 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.sel){ t.checked ? UI.sel.add(t.dataset.sel) : UI.sel.delete(t.dataset.sel); renderOrdersBody(); }
+  else if (t.dataset.minstock !== undefined){ S.products[+t.dataset.minstock].minStock = Math.max(0, Math.round(+t.value || 0)); save(); render(); }
   else if (t.id === 'pack-cost'){ const v = Math.max(0, Math.round(+t.value || 0)); t.value = v || ''; S.settings.packCost = v; save(); toast(`Đã lưu chi phí đóng gói: ${fmtMoney(v)}/đơn.`, 'ok', 2500); }
   else if (t.dataset.prod !== undefined){ const p = S.products[+t.dataset.prod]; const f = t.dataset.f; let v = t.value.trim();
-    if (f === 'sku'){ v = v.toUpperCase().replace(/\s+/g,''); if (!v || S.products.some((x, i) => i !== +t.dataset.prod && x.sku === v)){ toast('SKU trống hoặc bị trùng.', 'bad'); t.value = p.sku; return; } t.value = v; }
+    if (f === 'sku'){ v = v.toUpperCase().replace(/\s+/g,''); if (!v || S.products.some((x, i) => i !== +t.dataset.prod && x.sku === v)){ toast('SKU trống hoặc bị trùng.', 'bad'); t.value = p.sku; return; } t.value = v; S.stockMoves.forEach(m => { if (m.sku === p.sku) m.sku = v; }); }
     p[f] = ['cost','weight'].includes(f) ? Math.max(0, +v || 0) : v; save(); }
   else if (t.id === 'cust-note'){ custMeta(t.dataset.phone).note = t.value.trim(); save(); toast('Đã lưu ghi chú khách.', 'ok', 1500); }
   else if (t.id === 'show-done'){ UI.showDone = t.checked; render(); }
