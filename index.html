@@ -318,7 +318,7 @@ const UI = { group:'all', q:'', range:'30', sel:new Set(), form:null, editId:nul
 
 function defaults(){
   return { version:1, sample:false, seq:0,
-    settings:{ demo:true, apiBase:'https://api.mysupership.vn', token:'', payer:'2', config:'1', printSize:'A5', autoSync:0, prefix:'DH', fbToken:'', fbAccounts:'', fbVersion:'v25.0', fbAuto:true, fbLast:'',
+    settings:{ demo:true, apiBase:'https://api.mysupership.vn', token:'', payer:'2', config:'1', printSize:'A5', autoSync:0, prefix:'DH', packCost:0, fbToken:'', fbAccounts:'', fbVersion:'v25.0', fbAuto:true, fbLast:'',
       pickup:{code:'',name:'',contact:'',phone:'',address:'',province:'',district:'',commune:''} },
     products:[], orders:[], customers:{}, areas:{province:null, district:{}, commune:{}},
     ads:[], adNotes:{}, adChannels:[...AD_CHANNELS] };
@@ -824,15 +824,17 @@ function shipCostOf(o){
   if (o.payer === '1') return (f.shipment||0) + (f.insurance||0) + (f.return||0);
   return RETURN_GROUPS.includes(groupOf(o.status).id) ? (f.shipment||0) + (f.return||0) : 0;
 }
+// Chi phí đóng gói (hộp, túi, băng keo...): một mức chung cho mỗi đơn đã gửi; đơn hoàn, thất lạc vẫn tính vì vật tư đã dùng
+const packCost = () => Math.max(0, +S.settings.packCost || 0);
 function statsFor(a, b){
   const list = S.orders.filter(o => o.status !== 'draft' && o.status !== '0' && +new Date(o.createdAt) >= a && +new Date(o.createdAt) < b);
   const gid = o => groupOf(o.status).id;
   const ret = list.filter(o => RETURN_GROUPS.includes(gid(o))); const lost = list.filter(o => gid(o) === 'incident');
   const sold = list.filter(o => !RETURN_GROUPS.includes(gid(o)) && gid(o) !== 'incident');
   const ka = dayKey(a), kb = dayKey(b - 1);
-  const revenue = sum(sold, o => o.subtotal ?? o.amount), ship = sum(list, shipCostOf), cost = sum(sold, orderCost);
+  const revenue = sum(sold, o => o.subtotal ?? o.amount), ship = sum(list, shipCostOf), cost = sum(sold, orderCost), pack = list.length * packCost();
   const ads = sum((S.ads || []).filter(x => x.date >= ka && x.date <= kb), x => x.amount);
-  return { list, sold, ret, lost, ok:sold.filter(o => gid(o) === 'success').length, revenue, ship, cost, ads, profit:revenue - ship - cost - ads, noCost:sold.filter(o => !orderCost(o)).length };
+  return { list, sold, ret, lost, ok:sold.filter(o => gid(o) === 'success').length, revenue, ship, cost, pack, ads, profit:revenue - ship - cost - pack - ads, noCost:sold.filter(o => !orderCost(o)).length };
 }
 const pct = (a, b) => b ? (a / b * 100).toFixed(1).replace('.', ',') + '%' : '—';
 
@@ -856,10 +858,11 @@ function vOverview(){
   const plRow = (op, label, v, sub) => `<tr><td class="op">${op}</td><td>${label}${sub ? `<div class="muted sm">${sub}</div>` : ''}</td><td class="num">${fmtMoney(v)}</td></tr>`;
   return `<div class="page-head"><div><h1>Tổng quan</h1><p>Số liệu đơn tạo trong ${perName} (${fmtDay(new Date(a))}${b - a > DAY ? ' – ' + fmtDay(new Date(b - 1)) : ''}).</p></div><div class="row"><button class="btn" data-act="sync-all">Cập nhật trạng thái</button><a class="btn primary" href="#new-order">Tạo đơn</a></div></div>
   <div class="chips" style="margin-bottom:14px">${PERIODS.map(([k, l]) => `<button class="chip ${per===k?'on':''}" data-act="period" data-p="${k}">${l}</button>`).join('')}</div>
-  <div class="kpis">
+  <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
     <div class="kpi"><span class="lbl">Doanh thu</span><span class="val sm-val">${fmtMoney(st.revenue)}</span><span class="sub">${st.sold.length} đơn, không tính huỷ, hoàn</span></div>
     <div class="kpi"><span class="lbl">Phí ship</span><span class="val sm-val">${fmtMoney(st.ship)}</span><span class="sub">Phần shop trả, gồm phí hoàn</span></div>
     <div class="kpi"><span class="lbl">Giá vốn sản phẩm</span><span class="val sm-val">${fmtMoney(st.cost)}</span><span class="sub">${st.noCost ? `<span class="warn-txt">${st.noCost} đơn chưa có giá vốn</span>` : 'Theo giá vốn hiện tại trong Sản phẩm'}</span></div>
+    <div class="kpi"><span class="lbl">Đóng gói</span><span class="val sm-val">${fmtMoney(st.pack)}</span><span class="sub"><a href="#products">${packCost() ? fmtMoney(packCost()) + '/đơn' : 'Nhập chi phí đóng gói'}</a></span></div>
     <div class="kpi"><span class="lbl">Quảng cáo</span><span class="val sm-val">${fmtMoney(st.ads)}</span><span class="sub"><a href="#ads">Nhập chi phí ads</a>${st.ads && st.list.length ? ' · ' + fmtMoney(st.ads / st.list.length) + '/đơn' : ''}</span></div>
     <div class="kpi hl"><span class="lbl">Lợi nhuận</span><span class="val sm-val ${st.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(st.profit)}</span><span class="sub">Biên ${pct(st.profit, st.revenue)} doanh thu</span></div>
   </div>
@@ -875,6 +878,7 @@ function vOverview(){
       ${plRow('', 'Doanh thu', st.revenue, 'Tổng giá đơn hàng của đơn đang giao và đã giao')}
       ${plRow('−', 'Phí ship', st.ship, 'Đơn người gửi trả phí, và phí ship + phí hoàn của đơn hoàn')}
       ${plRow('−', 'Giá vốn sản phẩm', st.cost, 'Đơn hoàn không tính vì hàng quay về kho')}
+      ${plRow('−', 'Chi phí đóng gói', st.pack, `${st.list.length} đơn đã gửi × ${fmtMoney(packCost())}, gồm cả đơn hoàn`)}
       ${plRow('−', 'Quảng cáo', st.ads, 'Theo số nhập tay ở tab Quảng cáo')}
       <tr class="total"><td class="op">=</td><td>Lợi nhuận</td><td class="num ${st.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(st.profit)}</td></tr>
     </tbody></table></div></div>
@@ -1484,11 +1488,14 @@ function customerDetail(c){
 // ---------- Trang: Sản phẩm ----------
 function vProducts(){
   return `<div class="page-head"><div><h1>Sản phẩm</h1><p>SKU gốc dùng khi tạo đơn. SKU gộp như “2ROUGAL” hay “ROUGAL*2” được tự quy đổi thành SKU gốc × số lượng, nên không cần tạo riêng.</p></div><button class="btn primary" data-act="prod-add">+ Thêm sản phẩm</button></div>
+  <div class="panel" style="margin-bottom:16px"><div class="panel-h"><h3>Chi phí đóng gói</h3></div><div class="panel-b">
+    <div class="field" style="max-width:420px"><label for="pack-cost">Chi phí đóng gói mỗi đơn (₫)</label><input type="number" id="pack-cost" class="num" min="0" step="500" value="${packCost() || ''}" placeholder="0"><span class="help">Hộp, túi, băng keo, chống sốc… Trừ vào lợi nhuận của mọi đơn đã gửi, kể cả đơn cũ và đơn hoàn; không tính đơn nháp, đơn huỷ.</span></div>
+  </div></div>
   <div class="panel"><div class="tbl-wrap"><table class="tbl compact"><thead><tr><th style="min-width:150px">SKU</th><th style="min-width:240px">Tên sản phẩm</th><th class="num" style="min-width:120px">Giá vốn (₫)</th><th class="num" style="min-width:100px">Cân nặng (g)</th><th class="num">Đã bán 30 ngày</th><th></th></tr></thead><tbody>
   ${S.products.map((p, i) => { const sold = sum(S.orders.filter(o => o.status !== '0' && +new Date(o.createdAt) > Date.now()-30*864e5), o => sum(o.items.filter(x => x.sku === p.sku), x => x.qty));
     return `<tr><td><input type="text" class="mono" data-prod="${i}" data-f="sku" value="${esc(p.sku)}" aria-label="SKU"></td><td><input type="text" data-prod="${i}" data-f="name" value="${esc(p.name)}" aria-label="Tên"></td><td><input type="number" class="num" min="0" step="1000" data-prod="${i}" data-f="cost" value="${p.cost||0}" aria-label="Giá vốn"></td><td><input type="number" class="num" min="1" data-prod="${i}" data-f="weight" value="${p.weight}" aria-label="Cân nặng"></td><td class="num">${fmtNum(sold)}</td><td><button class="btn sm ghost" data-act="prod-del" data-i="${i}" aria-label="Xoá">×</button></td></tr>`; }).join('') || '<tr><td colspan="6" class="empty">Chưa có sản phẩm. Thêm sản phẩm trước khi tạo đơn.</td></tr>'}
   </tbody></table></div></div>
-  <p class="muted sm" style="margin-top:10px">Giá vốn chỉ dùng để tính lãi gộp trong trang Đối soát COD, không gửi sang SuperShip.</p>`;
+  <p class="muted sm" style="margin-top:10px">Giá vốn và chi phí đóng gói chỉ dùng để tính lợi nhuận ở Tổng quan, Quảng cáo và Đối soát COD, không gửi sang SuperShip.</p>`;
 }
 
 // ---------- Trang: Quảng cáo (nhập tay chi phí mỗi ngày) ----------
@@ -1526,7 +1533,7 @@ function vAds(){
     <div class="kpi"><span class="lbl">Doanh thu tháng</span><span class="val sm-val">${fmtMoney(tot.revenue)}</span><span class="sub">${tot.list.length} đơn</span></div>
     <div class="kpi"><span class="lbl">Chi phí ads / đơn</span><span class="val sm-val">${perOrder(tot)}</span><span class="sub">Ads ÷ số đơn đã gửi</span></div>
     <div class="kpi"><span class="lbl">ROAS</span><span class="val sm-val">${roas(tot)}</span><span class="sub">Doanh thu ÷ chi phí ads</span></div>
-    <div class="kpi hl"><span class="lbl">Lợi nhuận tháng</span><span class="val sm-val ${tot.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(tot.profit)}</span><span class="sub">Sau ship, giá vốn, ads</span></div>
+    <div class="kpi hl"><span class="lbl">Lợi nhuận tháng</span><span class="val sm-val ${tot.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(tot.profit)}</span><span class="sub">Sau ship, giá vốn, đóng gói, ads</span></div>
   </div>
   <div class="panel"><div class="panel-h"><h3>Theo ngày</h3><input type="month" id="ad-month" value="${UI.adMonth}" max="${today.slice(0, 7)}" aria-label="Chọn tháng" style="height:34px;width:auto"></div>
     <div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Ngày</th>${chs.map(c => `<th class="num">${esc(c)}</th>`).join('')}<th class="num">Tổng ads</th><th class="num">Số đơn</th><th class="num">Doanh thu</th><th class="num">Ads/đơn</th><th class="num">ROAS</th><th class="num">Lợi nhuận</th><th>Ghi chú</th></tr></thead><tbody>
@@ -1618,13 +1625,13 @@ function vCod(){
   const retd = S.orders.filter(o => RETURN_GROUPS.includes(groupOf(o.status).id));
   const feeOf = o => (o.fee.shipment||0) + (o.fee.insurance||0) + (o.fee.return||0);
   const net = o => o.amount - (o.payer === '1' ? (o.fee.shipment||0) + (o.fee.insurance||0) : 0);
-  const profit = sum(succ, o => o.amount - (o.payer === '1' ? feeOf(o) : 0) - orderCost(o)) - sum(retd, o => (o.payer === '1' ? feeOf(o) : (o.fee.shipment||0) + (o.fee.return||0)));
+  const profit = sum(succ, o => o.amount - (o.payer === '1' ? feeOf(o) : 0) - orderCost(o) - packCost()) - sum(retd, o => packCost() + (o.payer === '1' ? feeOf(o) : (o.fee.shipment||0) + (o.fee.return||0)));
   return `<div class="page-head"><div><h1>Đối soát COD</h1><p>SuperShip chưa có API bảng kê tiền. Đơn chuyển sang “Đã Đối Soát Giao Hàng” (#16) sẽ tự sang mục đã đối soát khi bạn cập nhật trạng thái.</p></div><button class="btn" data-act="sync-all">Cập nhật trạng thái</button></div>
   <div class="kpis">
     <div class="kpi"><span class="lbl">Chờ đối soát</span><span class="val">${fmtMoney(sum(waitL, net))}</span><span class="sub">${waitL.length} đơn đã giao · tiền thực nhận sau phí</span></div>
     <div class="kpi"><span class="lbl">Đã đối soát</span><span class="val">${fmtMoney(sum(done, net))}</span><span class="sub">${done.length} đơn</span></div>
     <div class="kpi"><span class="lbl">Phí vận chuyển & hoàn</span><span class="val">${fmtMoney(sum(S.orders.filter(o => o.ssCode && o.status !== '0'), feeOf))}</span><span class="sub">Gồm bảo hiểm, phí hoàn</span></div>
-    <div class="kpi"><span class="lbl">Lãi gộp ước tính</span><span class="val ${profit<0?'bad-txt':''}">${fmtMoney(profit)}</span><span class="sub">Doanh thu − giá vốn − phí, trừ thiệt hại đơn hoàn</span></div>
+    <div class="kpi"><span class="lbl">Lãi gộp ước tính</span><span class="val ${profit<0?'bad-txt':''}">${fmtMoney(profit)}</span><span class="sub">Doanh thu − giá vốn − đóng gói − phí, trừ thiệt hại đơn hoàn</span></div>
   </div>
   <div class="panel"><div class="panel-h"><h3>Đơn đã giao, chờ đối soát</h3><span class="muted sm">Cũ nhất ở trên</span></div>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Mã đơn</th><th>Giao lúc</th><th>Khách</th><th class="num">Thu hộ</th><th class="num">Phí ship</th><th class="num">Thực nhận</th><th class="num">Chờ</th></tr></thead><tbody>
@@ -1906,6 +1913,7 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.sel){ t.checked ? UI.sel.add(t.dataset.sel) : UI.sel.delete(t.dataset.sel); renderOrdersBody(); }
+  else if (t.id === 'pack-cost'){ const v = Math.max(0, Math.round(+t.value || 0)); t.value = v || ''; S.settings.packCost = v; save(); toast(`Đã lưu chi phí đóng gói: ${fmtMoney(v)}/đơn.`, 'ok', 2500); }
   else if (t.dataset.prod !== undefined){ const p = S.products[+t.dataset.prod]; const f = t.dataset.f; let v = t.value.trim();
     if (f === 'sku'){ v = v.toUpperCase().replace(/\s+/g,''); if (!v || S.products.some((x, i) => i !== +t.dataset.prod && x.sku === v)){ toast('SKU trống hoặc bị trùng.', 'bad'); t.value = p.sku; return; } t.value = v; }
     p[f] = ['cost','weight'].includes(f) ? Math.max(0, +v || 0) : v; save(); }
