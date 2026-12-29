@@ -318,7 +318,7 @@ const UI = { group:'all', q:'', range:'30', sel:new Set(), form:null, editId:nul
 
 function defaults(){
   return { version:1, sample:false, seq:0,
-    settings:{ demo:true, apiBase:'https://api.mysupership.vn', token:'', payer:'2', config:'1', printSize:'A5', autoSync:0, prefix:'DH', packCost:0, fbToken:'', fbAccounts:'', fbVersion:'v25.0', fbAuto:true, fbLast:'',
+    settings:{ demo:true, apiBase:'https://api.mysupership.vn', token:'', payer:'2', config:'1', printSize:'A5', autoSync:0, prefix:'DH', packCost:0, fbToken:'', fbAccounts:'', fbVersion:'v25.0', fbAuto:true, fbLast:'', posKey:'', posShop:'', posAuto:true, posLast:'',
       pickup:{code:'',name:'',contact:'',phone:'',address:'',province:'',district:'',commune:''} },
     products:[], orders:[], customers:{}, stockMoves:[], areas:{province:null, district:{}, commune:{}},
     ads:[], adNotes:{}, adChannels:[...AD_CHANNELS] };
@@ -793,6 +793,7 @@ const VIEWS = {
   'products':{label:'Sản phẩm', render:vProducts},
   'stock':{label:'Tồn kho', render:vStock},
   'ads':{label:'Quảng cáo', render:vAds, after:afterAds},
+  'ads-detail':{label:'Dữ liệu ADS chi tiết', render:vAdsDetail, after:afterAdsDetail},
   'cod':{label:'Đối soát COD', render:vCod},
   'config':{label:'Cài đặt', render:vConfig, after:afterConfig},
 };
@@ -841,12 +842,14 @@ function shipCostOf(o){
 const packCost = () => Math.max(0, +S.settings.packCost || 0);
 function statsFor(a, b){
   const list = S.orders.filter(o => o.status !== 'draft' && o.status !== '0' && +new Date(o.createdAt) >= a && +new Date(o.createdAt) < b);
+  const ka = dayKey(a), kb = dayKey(b - 1);
+  return calcStats(list, sum((S.ads || []).filter(x => x.date >= ka && x.date <= kb), x => x.amount));
+}
+function calcStats(list, ads){
   const gid = o => groupOf(o.status).id;
   const ret = list.filter(o => RETURN_GROUPS.includes(gid(o))); const lost = list.filter(o => gid(o) === 'incident');
   const sold = list.filter(o => !RETURN_GROUPS.includes(gid(o)) && gid(o) !== 'incident');
-  const ka = dayKey(a), kb = dayKey(b - 1);
   const revenue = sum(sold, o => o.subtotal ?? o.amount), ship = sum(list, shipCostOf), cost = sum(sold, orderCost), pack = list.length * packCost();
-  const ads = sum((S.ads || []).filter(x => x.date >= ka && x.date <= kb), x => x.amount);
   return { list, sold, ret, lost, ok:sold.filter(o => gid(o) === 'success').length, revenue, ship, cost, pack, ads, profit:revenue - ship - cost - pack - ads, noCost:sold.filter(o => !orderCost(o)).length };
 }
 const pct = (a, b) => b ? (a / b * 100).toFixed(1).replace('.', ',') + '%' : '—';
@@ -892,7 +895,7 @@ function vOverview(){
       ${plRow('−', 'Phí ship', st.ship, 'Đơn người gửi trả phí, và phí ship + phí hoàn của đơn hoàn')}
       ${plRow('−', 'Giá vốn sản phẩm', st.cost, 'Đơn hoàn không tính vì hàng quay về kho')}
       ${plRow('−', 'Chi phí đóng gói', st.pack, `${st.list.length} đơn đã gửi × ${fmtMoney(packCost())}, gồm cả đơn hoàn`)}
-      ${plRow('−', 'Quảng cáo', st.ads, 'Theo số nhập tay ở tab Quảng cáo')}
+      ${plRow('−', 'Quảng cáo', st.ads, 'Theo số ở tab Quảng cáo')}
       <tr class="total"><td class="op">=</td><td>Lợi nhuận</td><td class="num ${st.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(st.profit)}</td></tr>
     </tbody></table></div></div>
   </div>
@@ -1616,12 +1619,12 @@ function vAds(){
   const perOrder = st => st.ads && st.list.length ? fmtMoney(st.ads / st.list.length) : '—';
   const roas = st => st.ads ? (st.revenue / st.ads).toFixed(1).replace('.', ',') + 'x' : '—';
   const [dy, dm, dd] = UI.adDate.split('-');
-  return `<div class="page-head"><div><h1>Quảng cáo</h1><p>Nhập tay chi phí quảng cáo mỗi ngày, hoặc kết nối Facebook để tự lấy. Số này được trừ vào lợi nhuận ở trang Tổng quan.</p></div></div>
-  ${fbPanel()}
+  return `<div class="page-head"><div><h1>Quảng cáo</h1><p>Kết nối Poscake để tự lấy chi phí quảng cáo, hoặc nhập tay mỗi ngày. Số này được trừ vào lợi nhuận ở trang Tổng quan.</p></div></div>
+  ${posPanel()}${fbPanel()}
   <div class="panel"><div class="panel-h"><h3>Chi phí ngày ${dd}/${dm}/${dy}</h3><span class="muted sm">${cur.length ? 'Đã nhập · sửa số rồi bấm Lưu' : 'Chưa nhập'}</span></div><div class="panel-b stack">
     <div class="grid3">
       <div class="field"><label for="ad-date">Ngày</label><input type="date" id="ad-date" value="${UI.adDate}" max="${today}"></div>
-      ${chs.map((c, i) => { const auto = c === 'Facebook' && fbReady(); return `<div class="field"><label for="ad-c${i}">${esc(c)} (₫)${auto ? ' <span class="muted sm">· tự động</span>' : ''}</label><input type="number" id="ad-c${i}" class="num" min="0" step="1000" data-ad-ch="${esc(c)}" value="${(cur.find(x => x.channel === c) || {}).amount ?? ''}" placeholder="0" ${auto ? 'readonly title="Lấy tự động từ Facebook Ads"' : ''}></div>`; }).join('')}
+      ${chs.map((c, i) => { const auto = c === 'Facebook' && (fbReady() || (posReady() && cur.some(x => x.channel === c && x.src === 'pos'))); return `<div class="field"><label for="ad-c${i}">${esc(c)} (₫)${auto ? ' <span class="muted sm">· tự động</span>' : ''}</label><input type="number" id="ad-c${i}" class="num" min="0" step="1000" data-ad-ch="${esc(c)}" value="${(cur.find(x => x.channel === c) || {}).amount ?? ''}" placeholder="0" ${auto ? 'readonly title="Lấy tự động từ Poscake / Facebook Ads"' : ''}></div>`; }).join('')}
     </div>
     <div class="field"><label for="ad-note">Ghi chú</label><input type="text" id="ad-note" value="${esc(S.adNotes[UI.adDate] || '')}" placeholder="Vd: chạy thử mẫu quảng cáo mới"></div>
     <div class="row between wrap">
@@ -1643,6 +1646,112 @@ function vAds(){
     </tbody>${rows.length ? `<tfoot><tr><td>Cả tháng</td>${chs.map((c, i) => `<td class="num">${fmtNum(sum(rows, r => r.by[i]))}</td>`).join('')}<td class="num">${fmtNum(tot.ads)}</td><td class="num">${tot.list.length}</td><td class="num">${fmtNum(tot.revenue)}</td><td class="num">${perOrder(tot)}</td><td class="num">${roas(tot)}</td><td class="num ${tot.profit < 0 ? 'bad-txt' : ''}">${fmtNum(tot.profit)}</td><td></td></tr></tfoot>` : ''}</table></div></div>
   <p class="muted sm" style="margin-top:10px">Bấm vào một ngày trong bảng để sửa chi phí ngày đó. Số tiền trong bảng tính bằng đồng (₫).</p>`;
 }
+// ---------- Poscake: lấy đơn (tên, SĐT, ADS ID) và chi phí từng quảng cáo ----------
+const posReady = () => !!S.settings.posKey;
+async function loadPos(){
+  try { UI.pos = await serverApi('GET', 'api/pos/data'); UI.posAt = Date.now(); posIdx = null; if (currentView() === 'ads-detail') render(); }
+  catch(e) { if (currentView() === 'ads-detail') toast('Không đọc được dữ liệu Poscake: ' + e.message, 'bad'); }
+}
+async function posSync(since, until, silent){
+  if (UI.posBusy) return; UI.posBusy = 'Đang lấy đơn…'; UI.posErr = ''; if (!silent) render();
+  try {
+    await flush(true);
+    // Đơn Pos thường lên trước đơn CRM vài ngày nên lấy lùi thêm 7 ngày để đối chiếu
+    const r = await serverApi('POST', 'api/pos/sync', {what:'orders', since:dayKey(+new Date(since + 'T12:00:00') - 7*DAY), until});
+    if (String(S.settings.posShop) !== r.shop) S.settings.posShop = r.shop;
+    let total = 0; const cur = new Set();
+    for (let t = +new Date(since + 'T12:00:00'); dayKey(t) <= until; t += 5*DAY){
+      const a = dayKey(t), e = dayKey(t + 4*DAY), b = e < until ? e : until;
+      UI.posBusy = `Đang lấy ads ${a.slice(8)}/${a.slice(5, 7)} – ${b.slice(8)}/${b.slice(5, 7)}…`; if (!silent && !document.activeElement?.closest('#main input')) render();
+      const x = await serverApi('POST', 'api/pos/sync', {what:'ads', since:a, until:b, shop:r.shop}); x.currencies.forEach(c => cur.add(c));
+      const ch = 'Facebook'; if (!S.adChannels.includes(ch)) S.adChannels.unshift(ch);
+      for (const [k, v] of Object.entries(x.days)){
+        total += v; const old = S.ads.find(y => y.date === k && y.channel === ch);
+        if (!v && old && old.src !== 'pos') continue; // Pos không có số thì giữ số đã nhập
+        S.ads = S.ads.filter(y => !(y.date === k && y.channel === ch)); if (v) S.ads.push({date:k, channel:ch, amount:v, src:'pos'});
+      }
+    }
+    S.ads.sort((a, b) => a.date.localeCompare(b.date)); UI.posCur = [...cur].filter(c => c !== 'VND');
+    S.settings.posLast = new Date().toISOString(); save(); await loadPos();
+    if (!silent) toast(`Đã lấy từ Poscake: ${fmtNum(r.orders)} đơn, chi phí ads ${fmtMoney(total)}.`, 'ok', 6000);
+  } catch(e) { UI.posErr = e.message; save(); if (!silent) toast('Poscake: ' + e.message, 'bad', 9000); }
+  finally { UI.posBusy = ''; if (['ads', 'ads-detail', 'overview'].includes(currentView()) && !(document.activeElement && document.activeElement.closest('#main input'))) render(); }
+}
+function posAutoSync(){
+  if (!S || !posReady() || !S.settings.posAuto || UI.posBusy) return;
+  if (S.settings.posLast && Date.now() - new Date(S.settings.posLast) < 3600e3) return;
+  if (UI.posErr && Date.now() - (UI.posTry || 0) < 1800e3) return;
+  UI.posTry = Date.now(); posSync(dayKey(Date.now() - 6*DAY), dayKey(Date.now()), true);
+}
+function posPanel(){
+  const st = S.settings, ok = posReady(); const [y, m] = UI.adMonth.split('-');
+  return `<details class="panel" id="pos-box" style="margin-bottom:16px" ${ok && !UI.posOpen && !UI.posErr ? '' : 'open'}><summary class="panel-h"><h3>Poscake – lấy đơn và chi phí ads</h3>
+    <span class="sm ${UI.posErr ? 'bad-txt' : ok ? 'ok-txt' : 'muted'}">${UI.posBusy ? esc(UI.posBusy) : UI.posErr ? 'Lỗi – bấm để xem' : ok ? (st.posLast ? 'Đã kết nối · cập nhật ' + ago(st.posLast) : 'Đã nhập key') : 'Chưa kết nối · bấm để thiết lập'}</span></summary>
+    <div class="panel-b stack">
+      <div class="grid2">
+        <div class="field"><label for="pos-key">API key</label><input type="password" id="pos-key" data-pos="posKey" value="${esc(st.posKey)}" autocomplete="off"><span class="help">Trong Poscake: Cấu hình → Ứng dụng → Webhook/API → API Key.</span></div>
+        <div class="field"><label for="pos-shop">Shop ID</label><input type="text" id="pos-shop" class="mono" data-pos="posShop" value="${esc(st.posShop)}" placeholder="Tự nhận nếu chỉ có 1 shop"><span class="help">Là dãy số trên địa chỉ trang: pos.pancake.vn/shop/<strong>123456</strong>/…</span></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="pos-auto" ${st.posAuto ? 'checked' : ''}> Tự lấy 7 ngày gần nhất mỗi giờ khi CRM đang mở</label>
+      <div class="row wrap"><button class="btn primary" data-act="pos-sync-month" ${ok && !UI.posBusy ? '' : 'disabled'}>Lấy dữ liệu tháng ${m}/${y}</button><a class="btn ghost" href="#ads-detail">Xem dữ liệu ADS chi tiết</a></div>
+      ${UI.posErr ? `<div class="bad-txt sm">${esc(UI.posErr)}</div>` : ''}${(UI.posCur || []).length ? `<div class="warn-txt sm">Có tài khoản quảng cáo dùng tiền ${esc(UI.posCur.join(', '))}, CRM đang cộng như VNĐ.</div>` : ''}
+      <p class="muted sm" style="margin:0">Chi phí lấy từ Poscake ghi vào cột Facebook của từng ngày. Ngày Poscake không có chi phí thì giữ số đã nhập. Khi đã kết nối Poscake, phần tự lấy trực tiếp từ Facebook tạm dừng để không ghi đè nhau.</p>
+    </div></details>`;
+}
+// Đối chiếu đơn CRM ↔ đơn Pos theo SĐT; khách có nhiều đơn Pos thì lấy đơn gần ngày tạo đơn CRM nhất, cách không quá 30 ngày
+let posIdx = null;
+function posOrderOf(o){
+  if (!posIdx){ posIdx = new Map(); for (const p of UI.pos.orders){ const k = normPhone(p.phone); if (k.length < 9) continue; if (!posIdx.has(k)) posIdx.set(k, []); posIdx.get(k).push({...p, t:+new Date(p.at)}); } }
+  const t = +new Date(o.createdAt); let best = null;
+  for (const p of posIdx.get(normPhone(o.receiver && o.receiver.phone)) || []){ const d = Math.abs(p.t - t); if (d <= 30*DAY && (!best || d < best.d)) best = {p, d}; }
+  return best && best.p;
+}
+const LINK_STATE = {ok:['Khớp ADS','ok'], noad:['ADS ID không có trong dữ liệu ads','warn'], organic:['Đơn Pos không có ADS ID','neutral'], nopos:['Không thấy SĐT trên Pos','bad']};
+const ADS_LEVELS = [['ad','Quảng cáo'],['adset','Nhóm quảng cáo'],['campaign','Chiến dịch']];
+function adsReport(a, b, level){
+  const ads = new Map(UI.pos.ads.map(x => [x.id, x])); const ka = dayKey(a), kb = dayKey(b - 1); const rows = new Map();
+  const rowOf = adId => { const ad = ads.get(adId); const g = level === 'ad' || !ad ? null : ad[level]; const key = g && g.id ? level + g.id : 'ad' + adId;
+    if (!rows.has(key)) rows.set(key, {key, id:g && g.id ? g.id : adId, name:g && g.id ? g.name : ad ? ad.name : 'Không có trong dữ liệu ads', ad, known:!!ad, spend:0, imp:0, clicks:0, pos:0, list:[]}); return rows.get(key); };
+  for (const [date, id, spend, imp, clicks] of UI.pos.days) if (date >= ka && date <= kb){ const r = rowOf(id); r.spend += spend; r.imp += imp; r.clicks += clicks; }
+  for (const p of UI.pos.orders) if (p.adId){ const t = +new Date(p.at); if (t >= a && t < b) rowOf(p.adId).pos++; }
+  const links = S.orders.filter(o => o.status !== 'draft' && o.status !== '0' && +new Date(o.createdAt) >= a && +new Date(o.createdAt) < b).map(o => {
+    const p = posOrderOf(o); const row = p && p.adId ? rowOf(p.adId) : null; if (row) row.list.push(o);
+    return {o, p, ad:p && ads.get(p.adId), key:row && row.key, st:!p ? 'nopos' : !p.adId ? 'organic' : ads.has(p.adId) ? 'ok' : 'noad'}; });
+  const out = [...rows.values()]; out.forEach(r => { r.st = calcStats(r.list, r.spend); });
+  return {rows:out.sort((x, y) => y.spend - x.spend || y.list.length - x.list.length), links};
+}
+function vAdsDetail(){
+  const per = UI.period || 'month'; const [a, b] = periodRange(per); const level = UI.adLevel || 'ad';
+  const head = `<div class="page-head"><div><h1>Dữ liệu ADS chi tiết</h1><p>Đơn CRM ghép với đơn Poscake theo số điện thoại, rồi theo ADS ID để biết mỗi quảng cáo ra bao nhiêu đơn, lãi hay lỗ.</p></div><div class="row wrap"><span class="muted sm">${UI.posBusy ? esc(UI.posBusy) : S.settings.posLast ? 'Cập nhật ' + ago(S.settings.posLast) : ''}</span><button class="btn primary" data-act="pos-sync-period" ${posReady() && !UI.posBusy ? '' : 'disabled'}>Lấy dữ liệu kỳ này</button></div></div>
+  ${UI.posErr ? `<div class="hint bad" style="margin-bottom:14px"><span><strong>Lỗi Poscake:</strong> ${esc(UI.posErr)}</span><a class="btn sm" href="#ads">Xem kết nối</a></div>` : ''}
+  <div class="chips" style="margin-bottom:14px">${PERIODS.map(([k, l]) => `<button class="chip ${per===k?'on':''}" data-act="period" data-p="${k}">${l}</button>`).join('')}</div>`;
+  if (!posReady() && !(UI.pos && UI.pos.orders.length)) return head + `<div class="hint"><span><strong>Chưa kết nối Poscake.</strong> Nhập API key ở trang Quảng cáo để lấy đơn và chi phí ads.</span><a class="btn sm" href="#ads">Kết nối</a></div>`;
+  if (!UI.pos) return head + '<div class="panel"><div class="empty">Đang tải dữ liệu…</div></div>';
+  const {rows, links} = adsReport(a, b, level); const linked = links.filter(x => x.key); const spend = sum(rows, r => r.spend); const tot = calcStats(linked.map(x => x.o), spend);
+  const dash = '<span class="muted">—</span>', n = v => v ? fmtNum(v) : dash, roas = (rev, s) => s ? (rev / s).toFixed(1).replace('.', ',') + 'x' : dash;
+  const cells = (imp, clicks, pos, st, s) => `<td class="num">${n(imp)}</td><td class="num">${n(clicks)}</td><td class="num">${pct(clicks, imp)}</td><td class="num">${n(pos)}</td><td class="num strong">${n(st.list.length)}</td><td class="num">${n(st.ok)}</td><td class="num">${n(st.ret.length)}</td><td class="num">${st.list.length && s ? fmtNum(s / st.list.length) : dash}</td><td class="num">${n(st.revenue)}</td><td class="num">${roas(st.revenue, s)}</td><td class="num strong ${st.profit < 0 ? 'bad-txt' : ''}">${fmtNum(st.profit)}</td>`;
+  const cnt = k => links.filter(x => x.st === k).length; const sel = rows.find(r => r.key === UI.adKey); const f = LINK_STATE[UI.linkF] ? UI.linkF : 'all';
+  const shown = links.filter(x => (f === 'all' || x.st === f) && (!sel || x.key === sel.key));
+  return head + `<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
+    <div class="kpi"><span class="lbl">Chi phí ads</span><span class="val sm-val">${fmtMoney(spend)}</span><span class="sub">Theo Poscake</span></div>
+    <div class="kpi"><span class="lbl">Đơn từ ads</span><span class="val sm-val">${fmtNum(linked.length)}/${fmtNum(links.length)}</span><span class="sub">đơn CRM có ADS ID</span></div>
+    <div class="kpi"><span class="lbl">Chi phí ads / đơn</span><span class="val sm-val">${linked.length && spend ? fmtMoney(spend / linked.length) : '—'}</span><span class="sub">Ads ÷ đơn từ ads</span></div>
+    <div class="kpi"><span class="lbl">Doanh thu từ ads</span><span class="val sm-val">${fmtMoney(tot.revenue)}</span><span class="sub">Không tính đơn huỷ, hoàn</span></div>
+    <div class="kpi"><span class="lbl">ROAS</span><span class="val sm-val">${roas(tot.revenue, spend)}</span><span class="sub">Doanh thu ÷ chi phí ads</span></div>
+    <div class="kpi hl"><span class="lbl">Lợi nhuận từ ads</span><span class="val sm-val ${tot.profit < 0 ? 'bad-txt' : ''}">${fmtMoney(tot.profit)}</span><span class="sub">Sau ship, giá vốn, đóng gói, ads</span></div>
+  </div>
+  <div class="panel"><div class="panel-h"><h3>Hiệu quả theo quảng cáo</h3><div class="chips">${ADS_LEVELS.map(([k, l]) => `<button class="chip ${level===k?'on':''}" data-act="ads-level" data-l="${k}">${l}</button>`).join('')}</div></div>
+    <div class="tbl-wrap"><table class="tbl compact"><thead><tr><th style="min-width:220px">${ADS_LEVELS.find(x => x[0] === level)[1]}</th><th class="num">Chi phí</th><th class="num">Hiển thị</th><th class="num">Click</th><th class="num">CTR</th><th class="num">Đơn Pos</th><th class="num">Đơn CRM</th><th class="num">Đã giao</th><th class="num">Hoàn</th><th class="num">Ads/đơn</th><th class="num">Doanh thu</th><th class="num">ROAS</th><th class="num">Lợi nhuận</th></tr></thead><tbody>
+    ${rows.map(r => `<tr class="clickable ${sel === r ? 'on' : ''}" data-act="ads-pick" data-key="${esc(r.key)}"><td><div class="${r.known ? 'strong' : 'warn-txt'}">${esc(r.name || '(không tên)')}</div><div class="mono muted sm">${esc(r.id)}</div>${level === 'ad' && r.ad && r.ad.campaign ? `<div class="muted sm">${esc(r.ad.campaign.name)}</div>` : ''}</td><td class="num strong">${n(r.spend)}</td>${cells(r.imp, r.clicks, r.pos, r.st, r.spend)}</tr>`).join('') || '<tr><td colspan="13" class="empty">Chưa có dữ liệu ads trong kỳ này. Bấm “Lấy dữ liệu kỳ này”.</td></tr>'}
+    </tbody>${rows.length ? `<tfoot><tr><td>Tổng</td><td class="num">${fmtNum(spend)}</td>${cells(sum(rows, r => r.imp), sum(rows, r => r.clicks), sum(rows, r => r.pos), tot, spend)}</tr></tfoot>` : ''}</table></div></div>
+  <div class="panel" style="margin-top:16px"><div class="panel-h"><h3>Đối chiếu từng đơn</h3><div class="chips">${sel ? `<button class="chip on" data-act="ads-pick" data-key="${esc(sel.key)}">${esc(sel.name)} ×</button>` : ''}<button class="chip ${f==='all'?'on':''}" data-act="ads-link" data-f="all">Tất cả ${links.length}</button>${Object.entries(LINK_STATE).map(([k, x]) => `<button class="chip ${f===k?'on':''}" data-act="ads-link" data-f="${k}">${x[0]} ${cnt(k)}</button>`).join('')}</div></div>
+    <div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Đơn CRM</th><th>Khách</th><th>SĐT</th><th>Tên trên Pos</th><th>ADS ID</th><th>Quảng cáo</th><th class="num">Giá đơn</th><th>Trạng thái</th><th>Đối chiếu</th></tr></thead><tbody>
+    ${shown.slice(0, 300).map(({o, p, ad, st}) => `<tr class="clickable" data-act="open-order" data-id="${o.id}"><td><div class="mono strong">${esc(o.soc)}</div><div class="muted sm">${fmtDate(o.createdAt)}</div></td><td>${esc(o.receiver.name)}</td><td class="mono">${esc(o.receiver.phone)}</td><td>${p ? esc(p.name) : dash}</td><td class="mono sm">${p && p.adId ? esc(p.adId) : dash}</td><td class="sm">${ad ? esc(ad.name) : dash}</td><td class="num">${fmtMoney(o.subtotal ?? o.amount)}</td><td>${pill(o.status)}</td><td><span class="pill tone-${LINK_STATE[st][1]}">${LINK_STATE[st][0]}</span></td></tr>`).join('') || '<tr><td colspan="9" class="empty">Không có đơn nào.</td></tr>'}
+    </tbody></table></div></div>
+  <p class="muted sm" style="margin-top:10px">${shown.length > 300 ? 'Đang hiện 300 đơn đầu. ' : ''}Đơn tính theo ngày tạo trên CRM, chi phí theo ngày chạy ads. Khách có nhiều đơn trên Pos thì lấy đơn gần ngày tạo đơn CRM nhất, cách không quá 30 ngày.</p>`;
+}
+function afterAdsDetail(){ if (!UI.pos || Date.now() - (UI.posAt || 0) > 5*60000){ UI.posAt = Date.now(); loadPos(); } }
+
 // ---------- Facebook Ads: tự lấy chi phí theo ngày (qua server, token lưu trong Cài đặt) ----------
 const fbReady = () => !!(S.settings.fbToken && S.settings.fbAccounts);
 async function fbSync(since, until, silent){
@@ -1672,7 +1781,7 @@ async function fbSync(since, until, silent){
 }
 // Tự lấy 7 ngày gần nhất, tối đa mỗi giờ một lần, khi CRM đang mở
 function fbAutoSync(){
-  if (!S || !fbReady() || !S.settings.fbAuto || UI.fbBusy) return;
+  if (!S || posReady() || !fbReady() || !S.settings.fbAuto || UI.fbBusy) return;
   if (S.settings.fbLast && Date.now() - new Date(S.settings.fbLast) < 3600e3) return;
   fbSync(dayKey(Date.now() - 6*DAY), dayKey(Date.now()), true);
 }
@@ -1695,7 +1804,7 @@ function fbPanel(){
   const accs = (UI.fbAccounts || []).map(a => a.error ? `<div class="bad-txt">act_${esc(a.id)}: ${esc(a.error)}</div>`
     : `<div><span class="ok-txt">✓</span> ${esc(a.name || 'act_' + a.id)} <span class="mono muted">act_${esc(a.id)}</span>${a.currency && a.currency !== 'VND' ? ` <span class="warn-txt">· tiền tệ ${esc(a.currency)}, CRM đang cộng như VNĐ</span>` : ''}</div>`).join('');
   const [y, m] = UI.adMonth.split('-');
-  return `<details class="panel" id="fb-box" style="margin-bottom:16px" ${ok && !UI.fbOpen ? '' : 'open'}><summary class="panel-h"><h3>Facebook Ads – tự lấy chi phí</h3>
+  return `<details class="panel" id="fb-box" style="margin-bottom:16px" ${(ok || !UI.fbErr) && !UI.fbOpen ? '' : 'open'}><summary class="panel-h"><h3>Facebook Ads – tự lấy chi phí</h3>
     <span class="sm ${UI.fbErr ? 'bad-txt' : ok ? 'ok-txt' : 'muted'}">${UI.fbBusy ? 'Đang lấy…' : UI.fbErr ? 'Lỗi – bấm để xem' : ok ? (st.fbLast ? 'Đã kết nối · cập nhật ' + ago(st.fbLast) : 'Đã nhập token') : 'Chưa kết nối · bấm để thiết lập'}</span></summary>
     <div class="panel-b stack">
       <div class="grid3">
@@ -1711,6 +1820,9 @@ function fbPanel(){
 }
 function afterAds(){
   $$('[data-fb]').forEach(el => el.addEventListener('change', e => { S.settings[e.target.dataset.fb] = e.target.value.trim(); UI.fbErr = ''; save(); render(); }));
+  $$('[data-pos]').forEach(el => el.addEventListener('change', e => { S.settings[e.target.dataset.pos] = e.target.value.trim(); if (e.target.dataset.pos === 'posKey') S.settings.posShop = ''; UI.posErr = ''; save(); render(); }));
+  $('#pos-auto').onchange = e => { S.settings.posAuto = e.target.checked; save(); };
+  $('#pos-box').ontoggle = e => { UI.posOpen = e.target.open; };
   $('#fb-auto').onchange = e => { S.settings.fbAuto = e.target.checked; save(); };
   $('#fb-box').ontoggle = e => { UI.fbOpen = e.target.open; };
   $('#ad-date').onchange = e => { if (e.target.value){ UI.adDate = e.target.value; UI.adMonth = UI.adDate.slice(0, 7); render(); } };
@@ -1815,7 +1927,7 @@ function afterConfig(){
   $$('[data-pk]').forEach(el => el.addEventListener('change', e => { S.settings.pickup[e.target.dataset.pk] = e.target.value.trim(); save(); }));
   $('#cfg-import-file').onchange = e => { const file = e.target.files[0]; if (!file) return; const rd = new FileReader(); rd.onload = () => {
     try { const d = JSON.parse(rd.result); if (!d || !Array.isArray(d.orders)) throw new Error('File không đúng định dạng sao lưu.');
-      confirmBox('Khôi phục dữ liệu?', `File có ${d.orders.length} đơn. Dữ liệu hiện tại sẽ bị thay thế.`, 'Khôi phục', () => { const keepTok = S.settings.token; S = Object.assign(defaults(), d); S.settings = Object.assign(defaults().settings, d.settings||{}); if (!S.settings.token) S.settings.token = keepTok; saveReplace(); toast('Đã khôi phục dữ liệu.', 'ok'); render(); }, true);
+      confirmBox('Khôi phục dữ liệu?', `File có ${d.orders.length} đơn. Dữ liệu hiện tại sẽ bị thay thế.`, 'Khôi phục', () => { const keepTok = S.settings.token, keepPos = S.settings.posKey; S = Object.assign(defaults(), d); S.settings = Object.assign(defaults().settings, d.settings||{}); if (!S.settings.token) S.settings.token = keepTok; if (!S.settings.posKey) S.settings.posKey = keepPos; saveReplace(); toast('Đã khôi phục dữ liệu.', 'ok'); render(); }, true);
     } catch(err) { toast(err.message, 'bad'); } }; rd.readAsText(file); e.target.value = ''; };
 }
 function renderWarehouses(){
@@ -1917,7 +2029,7 @@ async function hookInfo(register){
 
 // ---------- Sao lưu ----------
 function exportData(){
-  const data = JSON.stringify(Object.assign({}, S, {settings:Object.assign({}, S.settings, {token:'', fbToken:''})}), null, 1);
+  const data = JSON.stringify(Object.assign({}, S, {settings:Object.assign({}, S.settings, {token:'', fbToken:'', posKey:''})}), null, 1);
   const name = `crm-don-hang-saoluu-${new Date().toISOString().slice(0,10)}.json`;
   if (!isEmbedded){ const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], {type:'application/json'})); a.download = name; document.body.append(a); a.click(); a.remove(); toast('Đã tải file sao lưu (không kèm token).', 'ok'); return; }
   openModal(`<div class="row between"><h3>Sao lưu dữ liệu</h3><button class="icon-btn" data-act="modal-close" aria-label="Đóng">×</button></div><p class="muted">Trong bản xem này không tải file được. Sao chép nội dung dưới đây và lưu thành file <span class="mono">${name}</span>. Token không được kèm theo.</p><textarea class="mono-box" readonly id="bk-text">${esc(data)}</textarea><div class="row end"><button class="btn primary" data-act="copy-el" data-el="#bk-text">Sao chép</button></div>`);
@@ -1976,14 +2088,19 @@ const H = {
   'form-reset': () => { UI.form = blankForm(); UI.editId = null; render(); },
   'cust-filter': a => { UI.custF = a.dataset.f; render(); },
   'period': a => { UI.period = a.dataset.p; try { localStorage.setItem(KEY + '-period', UI.period); } catch(e) {} render(); },
+  'pos-sync-month': () => { const [y, m] = UI.adMonth.split('-').map(Number); const today = dayKey(Date.now()), end = dayKey(+new Date(y, m, 1) - DAY); posSync(`${y}-${pad(m)}-01`, end < today ? end : today); },
+  'pos-sync-period': () => { const [a, b] = periodRange(UI.period || 'month'); posSync(dayKey(a), dayKey(b - 1)); },
+  'ads-level': a => { UI.adLevel = a.dataset.l; UI.adKey = null; render(); },
+  'ads-pick': a => { UI.adKey = UI.adKey === a.dataset.key ? null : a.dataset.key; render(); },
+  'ads-link': a => { UI.linkF = a.dataset.f; render(); },
   'fb-help': () => fbHelp(),
   'fb-sync-month': () => { const [y, m] = UI.adMonth.split('-').map(Number); const today = dayKey(Date.now()); const end = dayKey(+new Date(y, m, 1) - DAY);
     fbSync(`${y}-${pad(m)}-01`, end < today ? end : today); },
   'ad-pick': a => { UI.adDate = a.dataset.date; render(); window.scrollTo(0, 0); },
   'ad-save': () => {
     const d = $('#ad-date').value; if (!d) return toast('Chọn ngày trước.', 'warn');
-    S.ads = S.ads.filter(x => x.date !== d);
-    $$('[data-ad-ch]').forEach(inp => { const v = Math.max(0, Math.round(+inp.value || 0)); if (v) S.ads.push({date:d, channel:inp.dataset.adCh, amount:v}); });
+    const old = S.ads.filter(x => x.date === d); S.ads = S.ads.filter(x => x.date !== d);
+    $$('[data-ad-ch]').forEach(inp => { const v = Math.max(0, Math.round(+inp.value || 0)); if (v) S.ads.push(old.find(x => x.channel === inp.dataset.adCh && x.amount === v) || {date:d, channel:inp.dataset.adCh, amount:v}); });
     const note = $('#ad-note').value.trim(); if (note) S.adNotes[d] = note; else delete S.adNotes[d];
     S.ads.sort((a, b) => a.date.localeCompare(b.date)); save();
     toast(`Đã lưu chi phí quảng cáo ngày ${d.split('-').reverse().join('/')}: ${fmtMoney(sum(S.ads.filter(x => x.date === d), x => x.amount))}.`, 'ok'); render();
@@ -2035,11 +2152,12 @@ window.addEventListener('hashchange', () => { if (!S) return; closeModal(); rend
 // tự cập nhật trạng thái
 setInterval(pollServer, 30000);
 setInterval(fbAutoSync, 5*60000);
+setInterval(posAutoSync, 5*60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollServer(); });
 setInterval(() => { if (!S) return; const m = +S.settings.autoSync; if (!m || UI.busy) return; if (Date.now() - UI.lastAuto < m*60000) return; UI.lastAuto = Date.now(); syncMany(activeOrders(), true); }, 30000);
 
 load().then(() => {
-  render(); fbAutoSync();
+  render(); fbAutoSync(); posAutoSync();
   if (UI.migrated) toast(`Đã chuyển ${UI.migrated} đơn từ trình duyệt vào DB.`, 'ok', 6000);
 }).catch(e => {
   $('#main').innerHTML = `<div class="panel"><div class="panel-b stack"><h3>Không kết nối được server</h3><p class="muted">${esc(e.message)}. Hãy chạy <span class="mono">node server.js</span> rồi mở trang qua địa chỉ server (vd. http://localhost:3005), không mở file HTML trực tiếp.</p></div></div>`;

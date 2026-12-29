@@ -16,6 +16,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data', 'crm.db');
 const AUTH = process.env.APP_AUTH || '';
 const FB_GRAPH = process.env.FB_GRAPH || 'https://graph.facebook.com';
+const POS_API = process.env.POS_API || 'https://pos.pages.fm/api/v1';
 const MAX_BODY = 50 * 1024 * 1024;
 // Đổi mỗi lần deploy (index.html mới): tab đang mở so sánh để biết cần tải lại trang
 const BUILD = String(Math.round(fs.statSync(path.join(__dirname, 'index.html')).mtimeMs));
@@ -32,6 +33,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
   CREATE TABLE IF NOT EXISTS customers (phone TEXT PRIMARY KEY, data TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS stock_moves (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS pos_orders (id TEXT PRIMARY KEY, name TEXT, phone TEXT, ad_id TEXT, at TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS pos_ads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS pos_ad_days (date TEXT, ad_id TEXT, spend REAL, impressions INTEGER, clicks INTEGER, PRIMARY KEY (date, ad_id));
 `);
 // rev: tăng mỗi khi server tự ghi đơn (webhook / kéo từ SuperShip) để trình duyệt đang mở lấy về
 if (!db.prepare('PRAGMA table_info(orders)').all().some(c => c.name === 'rev')) db.exec('ALTER TABLE orders ADD COLUMN rev INTEGER NOT NULL DEFAULT 0');
@@ -51,6 +55,13 @@ const q = {
   custAll: db.prepare('SELECT phone, data FROM customers'),
   custSet: db.prepare('INSERT INTO customers (phone, data) VALUES (?, ?) ON CONFLICT(phone) DO UPDATE SET data = excluded.data'),
   custDel: db.prepare('DELETE FROM customers WHERE phone = ?'),
+  posOrderSet: db.prepare('INSERT INTO pos_orders (id, name, phone, ad_id, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, phone = excluded.phone, ad_id = excluded.ad_id, at = excluded.at'),
+  posAdSet: db.prepare('INSERT INTO pos_ads (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data'),
+  posDayDel: db.prepare('DELETE FROM pos_ad_days WHERE date = ?'),
+  posDaySet: db.prepare('INSERT INTO pos_ad_days (date, ad_id, spend, impressions, clicks) VALUES (?, ?, ?, ?, ?)'),
+  posOrders: db.prepare('SELECT name, phone, ad_id AS adId, at FROM pos_orders'),
+  posAds: db.prepare('SELECT data FROM pos_ads'),
+  posDays: db.prepare('SELECT date, ad_id, spend, impressions, clicks FROM pos_ad_days'),
   moveAll: db.prepare('SELECT data FROM stock_moves ORDER BY rowid'),
   moveSet: db.prepare('INSERT INTO stock_moves (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data'),
   moveDel: db.prepare('DELETE FROM stock_moves WHERE id = ?'),
@@ -72,7 +83,7 @@ function upsertOrder(o){
 function applyChanges(ch){
   db.exec('BEGIN');
   try {
-    if (ch.replace) db.exec('DELETE FROM orders; DELETE FROM customers; DELETE FROM meta; DELETE FROM stock_moves;');
+    if (ch.replace) db.exec('DELETE FROM orders; DELETE FROM customers; DELETE FROM meta; DELETE FROM stock_moves; DELETE FROM pos_orders; DELETE FROM pos_ads; DELETE FROM pos_ad_days;');
     if (ch.meta) q.metaSet.run('state', JSON.stringify(ch.meta));
     if (ch.products) q.metaSet.run('products', JSON.stringify(ch.products));
     let rev = null;
@@ -248,6 +259,81 @@ async function fbSpend(since, until){
   return { days, accounts };
 }
 
+// ---------- Poscake (Pancake POS): đơn hàng (tên, SĐT, ADS ID) và số liệu quảng cáo theo ngày ----------
+const VN = 7 * 3600e3, DAY = 864e5;
+const vnDay = t => new Date(t + VN).toISOString().slice(0, 10);
+const dayStart = d => Date.parse(d + 'T00:00:00+07:00');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function posApi(apiPath, query = {}){
+  const st = (getMeta('state') || {}).settings || {};
+  if (!st.posKey) throw new Error('Chưa nhập API key Poscake.');
+  const url = POS_API + apiPath + '?' + new URLSearchParams(Object.assign({}, query, { api_key: st.posKey }));
+  for (let i = 0; ; i++){
+    let res, d;
+    try { res = await fetch(url, { signal: AbortSignal.timeout(25000) }); d = await res.json().catch(() => null); }
+    catch (e) { if (i < 2){ await sleep(1000 * 2 ** i); continue; } throw new Error('Không kết nối được Poscake.'); }
+    if (res.ok && d && d.success !== false) return d;
+    const code = d && d.error_code;
+    if (code !== 109 && (res.status === 429 || res.status >= 500) && i < 3){ await sleep(1000 * 2 ** i); continue; }
+    if (code === 105) throw new Error('API key Poscake không đúng.');
+    if (code === 109) throw new Error('Nhập sai API key quá nhiều lần, Poscake khoá 5 phút.');
+    throw new Error((d && d.message) || 'Poscake trả lỗi HTTP ' + res.status);
+  }
+}
+async function posShopId(){
+  const st = (getMeta('state') || {}).settings || {};
+  if (/^\d+$/.test(String(st.posShop || ''))) return String(st.posShop);
+  const shops = (await posApi('/shops')).shops || [];
+  if (shops.length === 1) return String(shops[0].id);
+  throw new Error(shops.length ? 'Nhập Shop ID. API key này có các shop: ' + shops.map(s => `${s.name} (${s.id})`).join(', ') : 'API key này không xem được shop nào.');
+}
+// Đọc hết các trang; pageParam: orders dùng page_number, ads_manager dùng page
+async function posPages(apiPath, query, pageParam){
+  const out = [];
+  for (let page = 1; page <= 500; page++){
+    const d = await posApi(apiPath, Object.assign({}, query, { [pageParam]: page, page_size: 100 }));
+    out.push(...(d.data || []));
+    if (page >= (+d.total_pages || 1)) return out;
+  }
+  throw new Error('Poscake trả quá nhiều trang, hãy chọn khoảng ngày ngắn hơn.');
+}
+function inTx(fn){ db.exec('BEGIN'); try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } }
+async function posOrders(shop, since, until){
+  const list = await posPages(`/shops/${shop}/orders`, { updateStatus: 'inserted_at', startDateTime: dayStart(since) / 1000, endDateTime: (dayStart(until) + DAY) / 1000 - 1 }, 'page_number');
+  // Giờ của Poscake là UTC, có khi thiếu chữ Z
+  const utc = v => { const s = String(v || ''); const t = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(s) ? s : s + 'Z'); return t > 0 ? new Date(t).toISOString() : null; };
+  let n = 0;
+  inTx(() => { for (const o of list){
+    const at = utc(o.inserted_at); if (o.id == null || !at) continue;
+    q.posOrderSet.run(shop + ':' + o.id, String(o.bill_full_name || ''), String(o.bill_phone_number || (o.shipping_address || {}).phone_number || ''), String(o.ad_id || '').trim(), at); n++;
+  } });
+  return { orders: n };
+}
+async function posAds(shop, since, until){
+  const days = {}, currencies = new Set(), list = [];
+  for (let t = dayStart(since); vnDay(t) <= until; t += DAY) list.push(vnDay(t));
+  const one = async date => {
+    const s = dayStart(date) / 1000;
+    const ads = await posPages(`/shops/${shop}/ads_manager/ads_v2`, { start_time: s, end_time: s + 86399 }, 'page');
+    // Chỉ thay số liệu của ngày khi đã đọc đủ các trang
+    inTx(() => {
+      q.posDayDel.run(date); days[date] = 0;
+      const byId = new Map(ads.filter(a => a.id != null).map(a => [String(a.id), a]));
+      for (const [id, a] of byId){
+        const ref = x => x ? { id: String(x.id ?? ''), name: String(x.name || '') } : null; const i = a.insights || {};
+        q.posAdSet.run(id, JSON.stringify({ id, name: String(a.name || ''), status: String(a.effective_status || a.status || ''), account: ref(a.ad_account), campaign: ref(a.ad_campaign), adset: ref(a.ad_set) }));
+        const spend = Number(i.spend) || 0, imp = Number(i.impressions) || 0, clicks = Number(i.clicks) || 0;
+        if (!spend && !imp && !clicks) continue;
+        if (spend && a.ad_account && a.ad_account.currency) currencies.add(a.ad_account.currency);
+        q.posDaySet.run(date, id, spend, imp, clicks); days[date] += spend;
+      }
+      days[date] = Math.round(days[date]);
+    });
+  };
+  await Promise.all([0, 1, 2].map(async () => { while (list.length) await one(list.shift()); }));
+  return { days, currencies: [...currencies] };
+}
+
 const publicBase = req =>(req.headers['x-forwarded-proto'] || 'http') + '://' + req.headers.host;
 
 function send(res, code, body, type = 'application/json; charset=utf-8'){
@@ -296,6 +382,13 @@ http.createServer(async (req, res) => {
       if (req.method === 'POST') await ssApi('POST', '/v1/partner/webhooks/create', { body: { url: hookUrl } });
       let current = null; try { current = await ssApi('GET', '/v1/partner/webhooks'); } catch (e) { current = { error: e.message }; }
       return send(res, 200, { url: hookUrl, current });
+    }
+    if (url.pathname === '/api/pos/data' && req.method === 'GET') return send(res, 200, { orders: q.posOrders.all(), ads: q.posAds.all().map(r => JSON.parse(r.data)), days: q.posDays.all().map(r => [r.date, r.ad_id, r.spend, r.impressions, r.clicks]) });
+    if (url.pathname === '/api/pos/sync' && req.method === 'POST'){
+      const { what, since, until } = await readBody(req); const re = /^\d{4}-\d{2}-\d{2}$/;
+      if (!re.test(since) || !re.test(until) || since > until || dayStart(until) - dayStart(since) > 60 * DAY) return send(res, 400, { error: 'Khoảng ngày không hợp lệ' });
+      const shop = await posShopId();
+      return send(res, 200, Object.assign({ shop }, await (what === 'ads' ? posAds : posOrders)(shop, since, until)));
     }
     if (url.pathname === '/api/fb/spend' && req.method === 'POST'){
       const { since, until } = await readBody(req); const re = /^\d{4}-\d{2}-\d{2}$/;
