@@ -106,6 +106,8 @@ details.panel:not([open])>summary{border-bottom:0}
 .tgl i{position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
 .tgl.on{background:var(--ok)} .tgl.on i{left:18px} .tgl:disabled{opacity:.5;cursor:default}
 .linkname{border:0;background:none;padding:0;font:inherit;font-weight:600;color:inherit;text-align:left;cursor:pointer}
+.sortb{border:0;background:none;padding:0;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;cursor:pointer;white-space:nowrap}
+.sortb:hover,.sortb.on{color:var(--accent)}
 .linkname:hover{color:var(--accent);text-decoration:underline}
 .btn.sm{height:28px;padding:0 10px;font-size:12px}
 .btn[disabled]{opacity:.5;cursor:not-allowed}
@@ -828,11 +830,12 @@ const newOrderTabs = cur => `<div class="chips" style="margin-bottom:14px"><a cl
 // ---------- Số liệu theo kỳ: doanh thu, phí ship, giá vốn, quảng cáo, lợi nhuận ----------
 const DAY = 864e5;
 const dayKey = x => { const d = new Date(x); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
-const PERIODS = [['today','Hôm nay'],['yesterday','Hôm qua'],['week','Tuần này'],['month','Tháng này'],['lastmonth','Tháng trước']];
+const PERIODS = [['today','Hôm nay'],['yesterday','Hôm qua'],['last3','3 ngày qua'],['week','Tuần này'],['month','Tháng này'],['lastmonth','Tháng trước']];
 function periodRange(p){
   const t = new Date(); t.setHours(0,0,0,0);
   if (p === 'today') return [+t, +t + DAY];
   if (p === 'yesterday') return [+t - DAY, +t];
+  if (p === 'last3') return [+t - 2*DAY, +t + DAY]; // gồm cả hôm nay
   if (p === 'week') return [+t - ((t.getDay() + 6) % 7) * DAY, +t + DAY];
   if (p === 'lastmonth') return [+new Date(t.getFullYear(), t.getMonth() - 1, 1), +new Date(t.getFullYear(), t.getMonth(), 1)];
   return [+new Date(t.getFullYear(), t.getMonth(), 1), +t + DAY];
@@ -1788,6 +1791,18 @@ function fbTokenBox(){
     ${has ? '<div class="row"><button class="btn" data-act="fb-reload">Thử lại</button></div>' : ''}</div></div>`;
 }
 
+// Sắp xếp bảng ADS: [khoá, tên cột, giá trị]; giá trị null (ô "—" vì không tính được) luôn nằm cuối
+const ADS_COLS = [['name','',r => r.name || null], ['status','Bật/tắt',r => { const o = fbObj.get(r.id); return r.known && o && o.status ? +(o.status === 'ACTIVE') : null; }],
+  ['budget','Ngân sách',r => { const o = fbObj.get(r.id); return r.known && o ? o.daily ?? o.lifetime ?? null : null; }], ['spend','Chi phí',r => r.spend], ['imp','Hiển thị',r => r.imp], ['clicks','Click',r => r.clicks],
+  ['ctr','CTR',r => r.imp ? r.clicks / r.imp : null], ['pos','Đơn Pos',r => r.pos], ['orders','Đơn CRM',r => r.st.list.length], ['ok','Đã giao',r => r.st.ok], ['ret','Hoàn',r => r.st.ret.length],
+  ['cpo','Ads/đơn',r => r.st.list.length && r.spend ? r.spend / r.st.list.length : null], ['revenue','Doanh thu',r => r.st.revenue], ['roas','ROAS',r => r.spend ? r.st.revenue / r.spend : null], ['profit','Lợi nhuận',r => r.st.profit]];
+const adsSort = () => UI.adSort || {k:'spend', d:-1};
+function sortAds(rows){
+  const {k, d} = adsSort(), val = ADS_COLS.find(c => c[0] === k)[2];
+  return rows.map(r => [r, val(r)]).sort(([, x], [, y]) => x == null || y == null ? (x == null) - (y == null) : d * (typeof x === 'string' ? x.localeCompare(y, 'vi', {numeric:true}) : x - y)).map(x => x[0]);
+}
+const adsHead = first => ADS_COLS.map(([k, l]) => { const c = adsSort(), on = c.k === k; return `<th class="${['name','status'].includes(k) ? '' : 'num'}" ${k === 'name' ? 'style="min-width:220px"' : ''} ${on ? `aria-sort="${c.d < 0 ? 'descending' : 'ascending'}"` : ''}><button class="sortb ${on ? 'on' : ''}" data-act="ads-sort" data-k="${k}" title="Sắp xếp theo cột này">${l || first}${on ? (c.d < 0 ? ' ↓' : ' ↑') : ''}</button></th>`; }).join('');
+
 function vAdsDetail(){
   const per = UI.period || 'month'; const [a, b] = periodRange(per); const level = UI.adLevel || 'campaign', path = UI.adPath || {};
   const head = `<div class="page-head"><div><h1>Dữ liệu ADS chi tiết</h1><p>Đơn CRM ghép với đơn Poscake theo số điện thoại, rồi theo ADS ID để biết mỗi quảng cáo ra bao nhiêu đơn, lãi hay lỗ.</p></div><div class="row wrap"><span class="muted sm">${UI.posBusy ? esc(UI.posBusy) : S.settings.posLast ? 'Cập nhật ' + ago(S.settings.posLast) : ''}</span><button class="btn primary" data-act="pos-sync-period" ${posReady() && !UI.posBusy ? '' : 'disabled'}>Lấy dữ liệu kỳ này</button></div></div>
@@ -1799,7 +1814,7 @@ function vAdsDetail(){
   const dash = '<span class="muted">—</span>', n = v => v ? fmtNum(v) : dash, roas = (rev, s) => s ? (rev / s).toFixed(1).replace('.', ',') + 'x' : dash;
   const cells = (imp, clicks, pos, st, s) => `<td class="num">${n(imp)}</td><td class="num">${n(clicks)}</td><td class="num">${pct(clicks, imp)}</td><td class="num">${n(pos)}</td><td class="num strong">${n(st.list.length)}</td><td class="num">${n(st.ok)}</td><td class="num">${n(st.ret.length)}</td><td class="num">${st.list.length && s ? fmtNum(s / st.list.length) : dash}</td><td class="num">${n(st.revenue)}</td><td class="num">${roas(st.revenue, s)}</td><td class="num strong ${st.profit < 0 ? 'bad-txt' : ''}">${fmtNum(st.profit)}</td>`;
   const inPath = ad => ['campaign','adset'].every(k => !path[k] || (ad && ad[k] && ad[k].id === path[k].id));
-  const rows = rep.rows.filter(r => inPath(r.ad)); const drilled = !!(path.campaign || path.adset); const rSpend = sum(rows, r => r.spend), rTot = drilled ? calcStats(rows.flatMap(r => r.list), rSpend) : tot;
+  const rows = sortAds(rep.rows.filter(r => inPath(r.ad))); const drilled = !!(path.campaign || path.adset); const rSpend = sum(rows, r => r.spend), rTot = drilled ? calcStats(rows.flatMap(r => r.list), rSpend) : tot;
   UI.adIds = rows.filter(r => r.known).map(r => r.id);
   const cnt = k => links.filter(x => (k === 'all' || x.st === k) && inPath(x.ad)).length; const sel = rows.find(r => r.key === UI.adKey); const f = LINK_STATE[UI.linkF] ? UI.linkF : 'all';
   const shown = links.filter(x => (f === 'all' || x.st === f) && (!sel || x.key === sel.key) && inPath(x.ad));
@@ -1814,7 +1829,7 @@ function vAdsDetail(){
   ${fbTokenBox()}
   <div class="panel"><div class="panel-h"><h3>Hiệu quả theo quảng cáo</h3><div class="chips">${ADS_LEVELS.map(([k, l]) => `<button class="chip ${level===k?'on':''}" data-act="ads-level" data-l="${k}">${l}</button>`).join('')}${S.settings.fbToken ? `<button class="btn sm ghost" data-act="fb-reload" ${UI.fbLoading ? 'disabled' : ''}>${UI.fbLoading ? 'Đang tải…' : 'Tải lại trạng thái'}</button>` : ''}</div></div>
     ${drilled ? `<div class="panel-b row wrap" style="padding-block:10px"><button class="btn sm ghost" data-act="ads-level" data-l="campaign">‹ Tất cả chiến dịch</button>${path.campaign ? `<span class="muted">›</span>${path.adset ? `<button class="linkname" data-act="ads-level" data-l="adset">${esc(path.campaign.name)}</button>` : `<span class="strong">${esc(path.campaign.name)}</span>`}` : ''}${path.adset ? `<span class="muted">›</span><span class="strong">${esc(path.adset.name)}</span>` : ''}</div>` : ''}
-    <div class="tbl-wrap"><table class="tbl compact"><thead><tr><th style="min-width:220px">${ADS_LEVELS.find(x => x[0] === level)[1]}</th><th>Bật/tắt</th><th class="num">Ngân sách</th><th class="num">Chi phí</th><th class="num">Hiển thị</th><th class="num">Click</th><th class="num">CTR</th><th class="num">Đơn Pos</th><th class="num">Đơn CRM</th><th class="num">Đã giao</th><th class="num">Hoàn</th><th class="num">Ads/đơn</th><th class="num">Doanh thu</th><th class="num">ROAS</th><th class="num">Lợi nhuận</th></tr></thead><tbody>
+    <div class="tbl-wrap" id="ads-tbl"><table class="tbl compact"><thead><tr>${adsHead(ADS_LEVELS.find(x => x[0] === level)[1])}</tr></thead><tbody>
     ${rows.map(r => `<tr class="clickable ${sel === r ? 'on' : ''}" data-act="ads-pick" data-key="${esc(r.key)}"><td>${r.known && level !== 'ad' ? `<button class="linkname" data-act="ads-drill" data-id="${esc(r.id)}" title="Xem ${level === 'campaign' ? 'các nhóm quảng cáo' : 'các quảng cáo'} bên trong">${esc(r.name || '(không tên)')} ›</button>` : `<div class="${r.known ? 'strong' : 'warn-txt'}">${esc(r.name || '(không tên)')}</div>`}<div class="mono muted sm">${esc(r.id)}</div>${level === 'ad' && r.ad && r.ad.campaign ? `<div class="muted sm">${esc(r.ad.campaign.name)}</div>` : ''}</td>${fbCells(r, level)}<td class="num strong">${n(r.spend)}</td>${cells(r.imp, r.clicks, r.pos, r.st, r.spend)}</tr>`).join('') || '<tr><td colspan="15" class="empty">Chưa có dữ liệu ads trong kỳ này. Bấm “Lấy dữ liệu kỳ này”.</td></tr>'}
     </tbody>${rows.length ? `<tfoot><tr><td>Tổng</td><td></td><td></td><td class="num">${fmtNum(rSpend)}</td>${cells(sum(rows, r => r.imp), sum(rows, r => r.clicks), sum(rows, r => r.pos), rTot, rSpend)}</tr></tfoot>` : ''}</table></div></div>
   <div class="panel" style="margin-top:16px"><div class="panel-h"><h3>Đối chiếu từng đơn</h3><div class="chips">${sel ? `<button class="chip on" data-act="ads-pick" data-key="${esc(sel.key)}">${esc(sel.name)} ×</button>` : ''}<button class="chip ${f==='all'?'on':''}" data-act="ads-link" data-f="all">Tất cả ${cnt('all')}</button>${Object.entries(LINK_STATE).map(([k, x]) => `<button class="chip ${f===k?'on':''}" data-act="ads-link" data-f="${k}">${x[0]} ${cnt(k)}</button>`).join('')}</div></div>
@@ -1824,6 +1839,7 @@ function vAdsDetail(){
   <p class="muted sm" style="margin-top:10px">${shown.length > 300 ? 'Đang hiện 300 đơn đầu. ' : ''}Đơn tính theo ngày tạo trên CRM, chi phí theo ngày chạy ads. Khách có nhiều đơn trên Pos thì lấy đơn gần ngày tạo đơn CRM nhất, cách không quá 30 ngày.</p>`;
 }
 function afterAdsDetail(){
+  const w = $('#ads-tbl'); if (w){ w.scrollLeft = UI.adsX || 0; w.onscroll = () => { UI.adsX = w.scrollLeft; }; }
   const tk = $('#ad-token'); if (tk) tk.onchange = e => { S.settings.fbToken = e.target.value.trim(); UI.fbObjErr = ''; fbObj.clear(); save(); render(); };
   if (UI.pos && posReady()) loadFbObjects(UI.adLevel || 'campaign', UI.adIds || []);
   if (!UI.pos || Date.now() - (UI.posAt || 0) > 5*60000){ UI.posAt = Date.now(); loadPos(); } }
@@ -2167,6 +2183,7 @@ const H = {
   'pos-sync-month': () => { const [y, m] = UI.adMonth.split('-').map(Number); const today = dayKey(Date.now()), end = dayKey(+new Date(y, m, 1) - DAY); posSync(`${y}-${pad(m)}-01`, end < today ? end : today); },
   'pos-sync-period': () => { const [a, b] = periodRange(UI.period || 'month'); posSync(dayKey(a), dayKey(b - 1)); },
   'ads-level': a => { const l = a.dataset.l, p = UI.adPath || {}; UI.adLevel = l; UI.adKey = null; UI.adPath = l === 'campaign' ? {} : l === 'adset' ? {campaign:p.campaign} : p; render(); },
+  'ads-sort': a => { const k = a.dataset.k, c = adsSort(); UI.adSort = {k, d:c.k === k ? -c.d : k === 'name' ? 1 : -1}; render(); const b = $(`.sortb[data-k="${k}"]`); if (b) b.focus({preventScroll:true}); },
   'ads-drill': a => { const l = UI.adLevel || 'campaign', id = a.dataset.id, ad = UI.pos.ads.find(x => x[l] && x[l].id === id); if (!ad) return;
     UI.adPath = l === 'campaign' ? {campaign:ad.campaign} : {campaign:ad.campaign, adset:ad.adset}; UI.adLevel = l === 'campaign' ? 'adset' : 'ad'; UI.adKey = null; UI.linkF = 'all'; render(); },
   'fb-toggle': a => fbToggle(a.dataset.id),
