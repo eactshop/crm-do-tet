@@ -259,6 +259,68 @@ async function fbSpend(since, until){
   return { days, accounts };
 }
 
+// ---------- Facebook: trạng thái, bật/tắt và ngân sách của chiến dịch / nhóm / quảng cáo ----------
+// Facebook tính ngân sách theo đơn vị nhỏ nhất; VND và các loại tiền dưới đây không có phần lẻ
+const NO_CENTS = new Set(['VND','JPY','KRW','CLP','COP','CRC','HUF','IDR','ISK','PYG','TWD']);
+const fbCurrency = new Map();
+async function fbApi(method, apiPath, params){
+  const st = (getMeta('state') || {}).settings || {};
+  if (!st.fbToken) throw new Error('Chưa nhập Access token Facebook.');
+  const p = new URLSearchParams(Object.assign({}, params, { access_token: st.fbToken }));
+  const base = `${FB_GRAPH}/${String(st.fbVersion || 'v25.0').trim()}/${apiPath}`;
+  let res, d;
+  try { res = await fetch(method === 'GET' ? base + '?' + p : base, { method, body: method === 'GET' ? undefined : p, signal: AbortSignal.timeout(25000) }); d = await res.json().catch(() => null); }
+  catch (e) { throw new Error(method === 'GET' ? 'Không kết nối được Facebook.' : 'Facebook không phản hồi. Hãy tải lại trạng thái để xem thay đổi đã được nhận chưa.'); }
+  if (res.ok && d && !d.error) return d;
+  const er = (d && d.error) || {}; const err = new Error(er.error_user_msg || er.message || 'Facebook trả lỗi HTTP ' + res.status); err.code = er.code;
+  if (er.code === 190) err.message = 'Access token Facebook sai hoặc đã hết hạn.';
+  else if ([10, 200, 294].includes(er.code)) err.message = 'Token Facebook chưa đủ quyền. Cần quyền ads_management và quyền Quản lý chiến dịch trên tài khoản quảng cáo.';
+  throw err;
+}
+const FB_FIELDS = { campaign: 'id,status,effective_status,account_id,daily_budget,lifetime_budget', adset: 'id,status,effective_status,account_id,daily_budget,lifetime_budget,campaign{daily_budget,lifetime_budget}', ad: 'id,status,effective_status,account_id' };
+async function fbShape(x){
+  const acc = String(x.account_id || '');
+  if (acc && !fbCurrency.has(acc)) fbCurrency.set(acc, (await fbApi('GET', 'act_' + acc, { fields: 'currency' })).currency || 'VND');
+  const currency = fbCurrency.get(acc) || 'VND', unit = NO_CENTS.has(currency) ? 1 : 100; const money = v => +v > 0 ? +v / unit : null;
+  const c = x.campaign || {};
+  return { id: String(x.id), status: x.status, effective: x.effective_status, currency, daily: money(x.daily_budget), lifetime: money(x.lifetime_budget), byCampaign: !!(+c.daily_budget || +c.lifetime_budget) };
+}
+async function fbObjects(level, ids){
+  const out = [], errors = []; const fields = FB_FIELDS[level];
+  for (let i = 0; i < ids.length; i += 50){
+    const part = ids.slice(i, i + 50); let got = {};
+    try { got = await fbApi('GET', '', { ids: part.join(','), fields }); }
+    catch (e) {
+      if (e.code !== 100 || part.length === 1) { if (e.code === 100){ errors.push({ id: part[0], error: e.message }); continue; } throw e; }
+      // Một ID đã xoá / không có quyền làm hỏng cả lượt: đọc lại từng ID
+      const q2 = [...part];
+      await Promise.all([0, 1, 2, 3].map(async () => { while (q2.length){ const id = q2.shift(); try { got[id] = await fbApi('GET', id, { fields }); } catch (e2) { if (e2.code !== 100) throw e2; errors.push({ id, error: 'Không có quyền hoặc đã bị xoá' }); } } }));
+    }
+    for (const x of Object.values(got)) if (x && x.id) out.push(await fbShape(x));
+  }
+  return { objects: out, errors };
+}
+const fbKnown = (level, id) => q.posAds.all().some(r => { const a = JSON.parse(r.data); return level === 'ad' ? a.id === id : !!(a[level] && a[level].id === id); });
+async function fbUpdate({ level, id, status, budget, type }){
+  id = String(id || '');
+  if (!FB_FIELDS[level] || !/^\d+$/.test(id) || !fbKnown(level, id)) throw new Error('Không tìm thấy quảng cáo này trong dữ liệu Poscake.');
+  const body = {};
+  if (status !== undefined){ if (!['ACTIVE', 'PAUSED'].includes(status)) throw new Error('Trạng thái không hợp lệ.'); body.status = status; }
+  else {
+    if (level === 'ad') throw new Error('Quảng cáo không có ngân sách riêng.');
+    const cur = await fbShape(await fbApi('GET', id, { fields: FB_FIELDS[level] })); const unit = NO_CENTS.has(cur.currency) ? 1 : 100;
+    const amount = Math.round(Number(budget) * unit);
+    if (!(amount > 0) || !Number.isSafeInteger(amount)) throw new Error('Ngân sách không hợp lệ.');
+    // Chỉ sửa đúng loại ngân sách đang dùng, không đổi loại hay nơi đặt ngân sách
+    if (!['daily', 'lifetime'].includes(type) || cur[type] == null) throw new Error('Ngân sách đã thay đổi trên Facebook. Hãy tải lại trạng thái rồi sửa lại.');
+    body[type + '_budget'] = String(amount);
+  }
+  await fbApi('POST', id, body);
+  console.log(new Date().toISOString(), 'facebook', level, id, JSON.stringify(body));
+  // Đã đổi xong; đọc lại không được thì cũng không báo là đổi thất bại
+  try { return { object: await fbShape(await fbApi('GET', id, { fields: FB_FIELDS[level] })) }; } catch (e) { return { object: null }; }
+}
+
 // ---------- Poscake (Pancake POS): đơn hàng (tên, SĐT, ADS ID) và số liệu quảng cáo theo ngày ----------
 const VN = 7 * 3600e3, DAY = 864e5;
 const vnDay = t => new Date(t + VN).toISOString().slice(0, 10);
@@ -389,6 +451,15 @@ http.createServer(async (req, res) => {
       if (!re.test(since) || !re.test(until) || since > until || dayStart(until) - dayStart(since) > 60 * DAY) return send(res, 400, { error: 'Khoảng ngày không hợp lệ' });
       const shop = await posShopId();
       return send(res, 200, Object.assign({ shop }, await (what === 'ads' ? posAds : posOrders)(shop, since, until)));
+    }
+    if ((url.pathname === '/api/fb/objects' || url.pathname === '/api/fb/update') && req.method === 'POST'){
+      // Bắt buộc JSON để trang web khác không gửi lệnh thay người dùng được (trình duyệt sẽ chặn vì khác nguồn)
+      if (!/^application\/json/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Cần Content-Type application/json' });
+      const b = await readBody(req);
+      if (url.pathname === '/api/fb/update') return send(res, 200, await fbUpdate(b));
+      const ids = [...new Set((b.ids || []).map(String))].filter(x => /^\d+$/.test(x)).slice(0, 500);
+      if (!FB_FIELDS[b.level]) return send(res, 400, { error: 'Cấp quảng cáo không hợp lệ' });
+      return send(res, 200, await fbObjects(b.level, ids));
     }
     if (url.pathname === '/api/fb/spend' && req.method === 'POST'){
       const { since, until } = await readBody(req); const re = /^\d{4}-\d{2}-\d{2}$/;
