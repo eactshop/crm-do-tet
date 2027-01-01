@@ -1995,6 +1995,17 @@ function vConfig(){
       </div>
     </div></div>
 
+    <div class="panel"><div class="panel-h"><h3>Đổi mật khẩu đăng nhập</h3></div><form class="panel-b stack" id="pw-form">
+      <input type="text" name="username" autocomplete="username" value="admin" hidden>
+      <div class="grid3">
+        <div class="field"><label for="pw-cur">Mật khẩu hiện tại</label><input type="password" id="pw-cur" autocomplete="current-password" required></div>
+        <div class="field"><label for="pw-new">Mật khẩu mới</label><input type="password" id="pw-new" autocomplete="new-password" required minlength="8" maxlength="128"><span class="help">Ít nhất 8 ký tự, không dấu, không khoảng trắng.</span></div>
+        <div class="field"><label for="pw-new2">Nhập lại mật khẩu mới</label><input type="password" id="pw-new2" autocomplete="new-password" required></div>
+      </div>
+      <div class="row wrap"><button class="btn primary" type="submit" id="pw-go">Đổi mật khẩu</button><span id="pw-out" class="sm" role="status"></span></div>
+      <p class="muted">Đổi xong, mọi máy đang mở CRM đều phải đăng nhập lại bằng mật khẩu mới.</p>
+    </form></div>
+
     <div class="panel"><div class="panel-h"><h3>Dữ liệu</h3><span class="muted sm">${S.orders.length} đơn · ${S.products.length} sản phẩm · ${customerMap().size} khách</span></div><div class="panel-b stack">
       <p class="muted">Dữ liệu được lưu trong DB trên server (file data/crm.db). Vẫn nên sao lưu định kỳ.</p>
       <div class="row wrap">
@@ -2009,6 +2020,18 @@ function vConfig(){
 function afterConfig(){
   initAreaPicker('pk', S.settings.pickup, v => { Object.assign(S.settings.pickup, v); save(); });
   renderWarehouses();
+  $('#pw-form').onsubmit = async e => {
+    e.preventDefault(); const out = $('#pw-out'), btn = $('#pw-go'), next = $('#pw-new').value;
+    const say = (msg, cls) => { out.className = 'sm ' + cls; out.textContent = msg; };
+    if (next !== $('#pw-new2').value) return say('Hai ô mật khẩu mới chưa giống nhau.', 'bad-txt');
+    btn.disabled = true; say('Đang đổi…', '');
+    try {
+      await flush(true); // lưu hết trước, vì sau khi đổi phải đăng nhập lại
+      await serverApi('POST', 'api/password', {current:$('#pw-cur').value, next});
+      say('Đã đổi mật khẩu. Trang sẽ tải lại, hãy đăng nhập bằng mật khẩu mới.', 'ok-txt');
+      setTimeout(() => location.reload(), 2500);
+    } catch(err) { say(err.message, 'bad-txt'); btn.disabled = false; }
+  };
   $('#cfg-demo').onchange = e => {
     S.settings.demo = e.target.checked; save();
     if (!S.settings.demo && S.sample) toast('Đơn mẫu có mã SuperShip giả – nên xoá dữ liệu mẫu trước khi dùng thật.', 'warn', 7000);

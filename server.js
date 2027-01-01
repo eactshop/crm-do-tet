@@ -4,11 +4,14 @@
    Chạy: node server.js   (Node >= 22.13, không cần npm install)
    Biến môi trường: PORT (3005), HOST (127.0.0.1), DB_FILE (data/crm.db),
                     APP_AUTH="user:matkhau" để bật đăng nhập Basic Auth.
+                    Mật khẩu đổi trong Cài đặt (lưu băm trong DB) được ưu tiên; quên mật khẩu thì sửa APP_AUTH rồi chạy lại server.
    Webhook SuperShip: POST /hook/supership/<bí mật> (không cần đăng nhập).
    ============================================================ */
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const scrypt = require('node:util').promisify(crypto.scrypt);
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = +process.env.PORT || 3005;
@@ -33,6 +36,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
   CREATE TABLE IF NOT EXISTS customers (phone TEXT PRIMARY KEY, data TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS stock_moves (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS auth (id INTEGER PRIMARY KEY CHECK (id = 1), hash TEXT NOT NULL, env_hash TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS pos_orders (id TEXT PRIMARY KEY, name TEXT, phone TEXT, ad_id TEXT, at TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS pos_ads (id TEXT PRIMARY KEY, data TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS pos_ad_days (date TEXT, ad_id TEXT, spend REAL, impressions INTEGER, clicks INTEGER, PRIMARY KEY (date, ad_id));
@@ -410,14 +414,47 @@ function readBody(req){
     req.on('error', reject);
   });
 }
-function authorized(req){
+// ---------- Đăng nhập ----------
+// Bảng auth có dòng khi đã đổi mật khẩu trong Cài đặt: hash = băm "user:matkhau" đang dùng,
+// env_hash = băm APP_AUTH lúc đổi. APP_AUTH khác đi (quên mật khẩu, sửa env) thì APP_AUTH thắng.
+const AUTH_USER = AUTH.split(':')[0];
+async function hashAuth(s){ const salt = crypto.randomBytes(16); return salt.toString('hex') + ':' + (await scrypt(s, salt, 32)).toString('hex'); }
+async function checkAuth(s, stored){
+  const [salt, hash] = stored.split(':');
+  return crypto.timingSafeEqual(await scrypt(s, Buffer.from(salt, 'hex'), 32), Buffer.from(hash, 'hex'));
+}
+let authHash = '', authOk = null; // authOk: thông tin đăng nhập đúng gần nhất (băm nhanh), khỏi chạy scrypt mỗi request
+const quick = s => crypto.createHash('sha256').update(s).digest('hex');
+async function initAuth(){
+  if (!AUTH) return;
+  const row = db.prepare('SELECT hash, env_hash FROM auth WHERE id = 1').get();
+  if (row && await checkAuth(AUTH, row.env_hash)) authHash = row.hash;
+  else { if (row) db.exec('DELETE FROM auth'); authHash = await hashAuth(AUTH); }
+}
+async function validAuth(s){
+  const k = quick(s); if (k === authOk) return true;
+  const against = authHash; if (!await checkAuth(s, against) || against !== authHash) return false;
+  authOk = k; return true;
+}
+async function authorized(req){
   if (!AUTH) return true;
   const h = req.headers.authorization || '';
-  return h.startsWith('Basic ') && Buffer.from(h.slice(6), 'base64').toString('utf8') === AUTH;
+  return h.startsWith('Basic ') && validAuth(Buffer.from(h.slice(6), 'base64').toString('utf8'));
+}
+async function changePassword({ current, next }){
+  if (!AUTH) return [400, 'Server chưa bật đăng nhập (APP_AUTH)'];
+  if (typeof current !== 'string' || typeof next !== 'string') return [400, 'Thiếu mật khẩu'];
+  if (!/^[\x21-\x7e]{8,128}$/.test(next)) return [400, 'Mật khẩu mới cần 8–128 ký tự, không dấu, không khoảng trắng'];
+  if (!await validAuth(AUTH_USER + ':' + current)) return [400, 'Mật khẩu hiện tại không đúng'];
+  if (next === current) return [400, 'Mật khẩu mới phải khác mật khẩu hiện tại'];
+  const hash = await hashAuth(AUTH_USER + ':' + next), env = await hashAuth(AUTH);
+  db.prepare('INSERT INTO auth (id, hash, env_hash) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, env_hash = excluded.env_hash').run(hash, env);
+  authHash = hash; authOk = null;
+  return null;
 }
 
 fixPulledOrders(); fixStatuses();
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && req.url === '/hook/supership/' + hookSecret()){
     let payload; try { payload = await readBody(req); } catch (e) { return send(res, 400, { error: e.message }); }
     send(res, 200, { ok: true });
@@ -427,7 +464,7 @@ http.createServer(async (req, res) => {
   // Trang chính sách quyền riêng tư công khai (Facebook cần đọc được, không qua Basic Auth)
   if ((req.method === 'GET' || req.method === 'HEAD') && /^\/(privacy|data-deletion)\/?$/.test(req.url.split('?')[0]))
     return send(res, 200, fs.readFileSync(path.join(__dirname, 'privacy.html')), 'text/html; charset=utf-8');
-  if (!authorized(req)){ res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="CRM", charset="UTF-8"' }); return res.end('Cần đăng nhập'); }
+  if (!await authorized(req)){ res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="CRM", charset="UTF-8"' }); return res.end('Cần đăng nhập'); }
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/api/state' && req.method === 'GET') return send(res, 200, { state: readState(), rev: q.maxRev.get().rev, build: BUILD });
@@ -438,6 +475,11 @@ http.createServer(async (req, res) => {
         try { orders.push(await pullCode(code)); } catch (e) { errors.push({ code, error: e.message }); }
       }
       return send(res, 200, { orders, errors, rev: q.maxRev.get().rev });
+    }
+    if (url.pathname === '/api/password' && req.method === 'POST'){
+      if (!/^application\/json/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Cần Content-Type application/json' });
+      const bad = await changePassword(await readBody(req) || {});
+      return bad ? send(res, bad[0], { error: bad[1] }) : send(res, 200, { ok: true });
     }
     if (url.pathname === '/api/supership/webhook'){
       const hookUrl = publicBase(req) + '/hook/supership/' + hookSecret();
@@ -473,4 +515,5 @@ http.createServer(async (req, res) => {
     console.error(e);
     send(res, 500, { error: e.message });
   }
-}).listen(PORT, HOST, () => console.log(`CRM Đơn Hàng: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}  (DB: ${DB_FILE})`));
+});
+initAuth().then(() => server.listen(PORT, HOST, () => console.log(`CRM Đơn Hàng: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}  (DB: ${DB_FILE})`)));
